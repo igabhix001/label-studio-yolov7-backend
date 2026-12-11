@@ -1,0 +1,29 @@
+# Development example configuration for the YOLOv7 Label Studio ML backend.
+# Production deployments should mount an operator-managed config file at /app/config/model.yaml
+# (or point MODEL_CONFIG_PATH to the mounted path) and keep secrets in environment variables.
+
+model:
+  weights: /models/yolov7.pt
+  version: yolov7-public-v1
+  device: auto
+  image_size: 640
+  confidence_threshold: 0.25
+  iou_threshold: 0.45
+  max_detections: 300
+  use_fp16: false
+
+label_mapping:
+  person: Person
+  car: Vehicle
+  bus: Vehicle
+  truck: Vehicle
+  motorcycle: Vehicle
+
+image_retrieval:
+  timeout_seconds: 30
+  max_image_bytes: 20971520
+  max_image_pixels: 50000000
+  allowed_origins:
+    - https://github.com
+    - https://raw.githubusercontent.com
+    - https://ultralytics.com

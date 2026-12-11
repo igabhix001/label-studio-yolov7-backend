@@ -96,11 +96,11 @@ def _import_yolov7_modules(yolov7_dir: Path):
     if yolov7_str not in sys.path:
         sys.path.insert(0, yolov7_str)
 
-    from models.experimental import attempt_load
+    from models.common import Conv
     from utils.datasets import letterbox
     from utils.general import check_img_size, non_max_suppression, scale_coords
 
-    return attempt_load, letterbox, check_img_size, non_max_suppression, scale_coords
+    return Conv, letterbox, check_img_size, non_max_suppression, scale_coords
 
 
 def resolve_device(device: str = "auto") -> torch.device:
@@ -211,7 +211,7 @@ class YOLOv7Detector:
 
         self.yolov7_dir = resolve_yolov7_dir(yolov7_dir)
         (
-            attempt_load,
+            conv_cls,
             self._letterbox,
             check_img_size,
             self._non_max_suppression,
@@ -227,7 +227,7 @@ class YOLOv7Detector:
         self.iou_thres = float(iou_thres)
         self.max_detections = int(max_detections)
 
-        self.model = self._load_model(attempt_load, self.weights_path, self.device)
+        self.model = self._load_model(self.weights_path, self.device, conv_cls)
         raw_stride = getattr(self.model, "stride", None)
         if raw_stride is None:
             raise CheckpointLoadError("Loaded model does not expose 'stride' attribute.")
@@ -273,11 +273,46 @@ class YOLOv7Detector:
             raise ValueError(f"max_detections must be a positive integer, got {max_detections!r}.")
 
     @staticmethod
-    def _load_model(attempt_load, weights_path: Path, device: torch.device):
+    def _load_model(weights_path: Path, device: torch.device, conv_cls):
+        """Load an operator-approved local YOLOv7 checkpoint.
+
+        Security note: Legacy YOLOv7 checkpoints serialize pickled nn.Module graphs
+        (e.g., models.yolo.Model), which PyTorch >=2.6 weights_only=True rejects.
+        Explicit weights_only=False is restricted strictly to this controlled local
+        checkpoint loader; untrusted uploads or remote checkpoint URLs are never
+        accepted.
+        """
         try:
-            # Wrap attempt_load in no_grad so upstream fuse() ops keep fused weights as leaf tensors.
             with torch.no_grad():
-                model = attempt_load(str(weights_path), map_location=device)
+                ckpt = torch.load(str(weights_path), map_location=device, weights_only=False)
+                if not isinstance(ckpt, dict):
+                    raise CheckpointLoadError(
+                        f"Expected checkpoint dict in '{weights_path}', got {type(ckpt).__name__}."
+                    )
+                raw_model = ckpt.get("ema") or ckpt.get("model")
+                if raw_model is None or not isinstance(raw_model, torch.nn.Module):
+                    raise CheckpointLoadError(
+                        f"Checkpoint '{weights_path}' does not contain a valid 'ema' or 'model' nn.Module."
+                    )
+                model = raw_model.float().fuse().eval()
+                for module in model.modules():
+                    if isinstance(
+                        module,
+                        (
+                            torch.nn.Hardswish,
+                            torch.nn.LeakyReLU,
+                            torch.nn.ReLU,
+                            torch.nn.ReLU6,
+                            torch.nn.SiLU,
+                        ),
+                    ):
+                        module.inplace = True
+                    elif isinstance(module, torch.nn.Upsample):
+                        module.recompute_scale_factor = None
+                    elif isinstance(module, conv_cls):
+                        module._non_persistent_buffers_set = set()
+        except CheckpointLoadError:
+            raise
         except (
             OSError,
             EOFError,

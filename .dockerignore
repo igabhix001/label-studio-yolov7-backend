@@ -1,0 +1,67 @@
+# Version control & local environments
+.git/
+.gitignore
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets & local runtime configs
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*credentials*
+*secret*
+configs/model.yaml
+configs/*.local.yaml
+
+# Checkpoints, partial downloads, local upstream clones & datasets
+third_party/
+yolov7/
+label-studio-ml-backend/
+models/
+datasets/
+data/
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.weights
+*.part
+*.tmp
+
+# Runtime caches, logs & development artifacts
+runs/
+logs/
+*.log
+.cache/
+cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+label-studio-data/
+tmp/
+temp/
+tests/
+docs/
+
+# Internal client/project reference documents
+conversation.md
+MAIN_LabelStudio AI Backend Milestones.md
+Labeling & Training Documentation.pdf
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

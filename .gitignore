@@ -23,20 +23,38 @@ env/
 !.env.example
 *.pem
 *.key
+*.crt
+*credentials*
+*secret*
 
-# Upstream pinned clone & downloaded model weights
+# Local runtime config overrides (keep example templates tracked)
+configs/model.yaml
+configs/*.local.yaml
+
+# Upstream pinned clone & model weights / partial downloads
 third_party/yolov7/
 yolov7/
 label-studio-ml-backend/
-models/*.pt
-models/*.pth
-models/*.onnx
+models/*
 !models/.gitkeep
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.weights
+*.part
+*.tmp
 
-# Runtime / test / cache outputs
+# Local datasets & runtime caches / logs
+datasets/
+data/
 runs/
 logs/
+*.log
+.cache/
+cache/
 *.db
+*.db-*
 *.sqlite
 *.sqlite3
 label-studio-data/

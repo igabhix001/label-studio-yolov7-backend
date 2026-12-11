@@ -144,21 +144,40 @@ def test_exif_orientation_preserved(tmp_path: Path) -> None:
     assert bgr.shape == (80, 120, 3)
 
 
-def test_matches_upstream_detect_py_on_bus(tmp_path: Path) -> None:
+def _bbox_iou(box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+@pytest.mark.parametrize("image_name", ["bus.jpg", "horses.jpg"])
+def test_matches_upstream_detect_py_parity(tmp_path: Path, image_name: str) -> None:
+    """Verify class, box coordinate, IoU, and confidence parity against upstream detect.py
+    across both portrait (810x1080) and landscape (773x512) non-square images.
+    """
     weights = _require_yolov7_and_weights("yolov7.pt")
-    bus_path = PUBLIC_IMAGES_DIR / "bus.jpg"
+    img_path = PUBLIC_IMAGES_DIR / image_name
 
     detector = YOLOv7Detector(weights, device="cpu", conf_thres=0.25, iou_thres=0.45)
-    module_res = detector.predict_path(bus_path)
+    module_res = detector.predict_path(img_path)
+    orig_w, orig_h = module_res.image_width, module_res.image_height
+    assert orig_w != orig_h, f"Expected non-square test image for letterbox check, got {orig_w}x{orig_h}"
 
     detect_out = tmp_path / "detect_run"
+    run_name = img_path.stem
     cmd = [
         sys.executable,
         str(YOLOV7_DIR / "detect.py"),
         "--weights",
         str(weights),
         "--source",
-        str(bus_path),
+        str(img_path),
         "--img-size",
         "640",
         "--conf-thres",
@@ -174,19 +193,53 @@ def test_matches_upstream_detect_py_on_bus(tmp_path: Path) -> None:
         "--project",
         str(detect_out),
         "--name",
-        "bus",
+        run_name,
         "--exist-ok",
     ]
     subprocess.run(cmd, cwd=str(YOLOV7_DIR), check=True, capture_output=True, text=True)
 
-    txt_file = detect_out / "bus" / "labels" / "bus.txt"
+    txt_file = detect_out / run_name / "labels" / f"{img_path.stem}.txt"
     assert txt_file.is_file()
     lines = [line.strip() for line in txt_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(module_res.detections) == len(lines)
 
-    module_classes = sorted(det.class_id for det in module_res.detections)
-    detect_classes = sorted(int(line.split()[0]) for line in lines)
-    assert module_classes == detect_classes
+    upstream_dets: list[tuple[int, tuple[float, float, float, float], float]] = []
+    for line in lines:
+        parts = line.split()
+        cls_id = int(parts[0])
+        xc, yc, w, h, conf = (float(v) for v in parts[1:6])
+        x1 = (xc - w / 2.0) * orig_w
+        y1 = (yc - h / 2.0) * orig_h
+        x2 = (xc + w / 2.0) * orig_w
+        y2 = (yc + h / 2.0) * orig_h
+        upstream_dets.append((cls_id, (x1, y1, x2, y2), conf))
+
+    assert len(module_res.detections) == len(upstream_dets)
+
+    unmatched = list(range(len(upstream_dets)))
+    for mod_det in module_res.detections:
+        same_class_candidates = [
+            idx for idx in unmatched if upstream_dets[idx][0] == mod_det.class_id
+        ]
+        assert same_class_candidates, f"No unmatched upstream detection for class {mod_det.class_id}"
+
+        best_idx = max(
+            same_class_candidates,
+            key=lambda idx: _bbox_iou(mod_det.bbox_xyxy, upstream_dets[idx][1]),
+        )
+        unmatched.remove(best_idx)
+        up_cls, up_box, up_conf = upstream_dets[best_idx]
+
+        iou_raw = _bbox_iou(mod_det.bbox_xyxy, up_box)
+        rounded_mod = tuple(float(round(c)) for c in mod_det.bbox_xyxy)
+        rounded_up = tuple(float(round(c)) for c in up_box)
+        iou_rounded = _bbox_iou(rounded_mod, rounded_up)
+        max_coord_diff = max(abs(a - b) for a, b in zip(mod_det.bbox_xyxy, up_box))
+        assert mod_det.class_id == up_cls
+        # detect.py calls .round() before saving normalized txt labels, which shifts tiny boxes by <=0.5px/edge.
+        assert max_coord_diff <= 1.0, f"Coord diff {max_coord_diff:.3f}px on {image_name}"
+        assert iou_raw >= 0.90, f"Low raw IoU {iou_raw:.4f} on {image_name}: {mod_det.bbox_xyxy} vs {up_box}"
+        assert iou_rounded >= 0.99, f"Low rounded IoU {iou_rounded:.4f} on {image_name}: {rounded_mod} vs {rounded_up}"
+        assert abs(mod_det.confidence - up_conf) <= 1e-3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
