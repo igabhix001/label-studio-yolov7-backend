@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Upstream pinned clone & downloaded model weights
+third_party/yolov7/
+yolov7/
+label-studio-ml-backend/
+models/*.pt
+models/*.pth
+models/*.onnx
+!models/.gitkeep
+
+# Runtime / test / cache outputs
+runs/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+label-studio-data/
+traced_model.pt
+tmp/
+temp/
+
+# Internal client/project reference documents (kept local only)
+conversation.md
+MAIN_LabelStudio AI Backend Milestones.md
+Labeling & Training Documentation.pdf
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
