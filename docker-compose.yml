@@ -8,6 +8,10 @@
 # - Basic Authentication (ML_SERVER_BASIC_AUTH_USER / ML_SERVER_BASIC_AUTH_PASS) is REQUIRED
 #   and binds to 127.0.0.1 by default so port 9090 is never exposed unencrypted on 0.0.0.0.
 #   Place an HTTPS reverse proxy (e.g. ALB, Nginx, Caddy) with TLS termination in front of it.
+# - Prepare external configuration before starting: cp configs/model.example.yaml configs/model.yaml
+# - GPU builds default to the verified CUDA 11.8 baseline and can be overridden with
+#   TORCH_INDEX_URL / TORCH_VERSION / TORCHVISION_VERSION (or GPU_TORCH_*). Newer wheel
+#   combinations must be validated against the target NVIDIA driver and GPU before release.
 # - For local unauthenticated testing alongside a dev Label Studio instance, see docker-compose.ls-dev.yml.
 
 x-backend-common: &backend-common
@@ -33,7 +37,7 @@ x-backend-common: &backend-common
     - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-9090}:${PORT:-9090}"
   volumes:
     - ./models:/models:ro
-    - ${MODEL_CONFIG_FILE:-./configs/model.example.yaml}:/app/config/model.yaml:ro
+    - ${MODEL_CONFIG_FILE:-./configs/model.yaml}:/app/config/model.yaml:ro
   read_only: true
   tmpfs:
     - /tmp:size=256M,mode=1777
@@ -50,9 +54,9 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-        TORCH_VERSION: ${TORCH_VERSION:-2.7.1}
-        TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.22.1}
+        TORCH_INDEX_URL: ${CPU_TORCH_INDEX_URL:-${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}}
+        TORCH_VERSION: ${CPU_TORCH_VERSION:-${TORCH_VERSION:-2.7.1}}
+        TORCHVISION_VERSION: ${CPU_TORCHVISION_VERSION:-${TORCHVISION_VERSION:-0.22.1}}
     image: label-studio-yolov7-backend:cpu
     container_name: label-studio-yolov7-backend
 
@@ -64,9 +68,9 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu118
-        TORCH_VERSION: ${TORCH_VERSION:-2.7.1}
-        TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.22.1}
+        TORCH_INDEX_URL: ${GPU_TORCH_INDEX_URL:-${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu118}}
+        TORCH_VERSION: ${GPU_TORCH_VERSION:-${TORCH_VERSION:-2.7.1}}
+        TORCHVISION_VERSION: ${GPU_TORCHVISION_VERSION:-${TORCHVISION_VERSION:-0.22.1}}
     image: label-studio-yolov7-backend:cu118
     container_name: label-studio-yolov7-backend-gpu
     deploy:

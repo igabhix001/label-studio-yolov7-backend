@@ -26,41 +26,43 @@
 ### Key Python Packages (`Python 3.11`)
 - Host `.venv` (`cu118`): `torch==2.7.1+cu118`, `torchvision==0.22.1+cu118`, `numpy==2.2.6`, `opencv-python-headless==4.12.0.88`, `pillow==13.0.0`, `PyYAML==6.0.4`, `Flask==3.1.3`, `gunicorn==27.0.1`, `requests==2.34.2`, `label-studio-sdk==2.1.6`, `semver==3.2.1`, `setuptools==84.2.1`
 - Release CPU Docker image (`label-studio-yolov7-backend:cpu`, `2.47 GB`): `torch==2.7.1+cpu`, `torchvision==0.22.1+cpu`, all pinned runtime libraries (`pip check` = zero errors)
+- Evaluated Patched CPU Docker image (`label-studio-yolov7-backend:cpu-eval`, `2.63 GB`, non-default build-arg test): `torch==2.15.0+cpu`, `torchvision==0.29.1+cpu`, `numpy==2.2.6`, `label-studio-ml==2.0.1.dev0` (`pip check` = zero errors)
 - Release GPU Docker image (`label-studio-yolov7-backend:cu118`, `10.0 GB`): `torch==2.7.1+cu118`, `torchvision==0.22.1+cu118`, all pinned runtime libraries (`pip check` = zero errors)
 
 ---
 
 ## 2. Automated Test Suite Results (`pytest`)
 
-Executed after final Milestone 4 corrections (`.\.venv\Scripts\python.exe -m pytest -v tests/`):
+Executed after final handoff release corrections (`.\.venv\Scripts\python.exe -m pytest -v tests/`):
 
-- **Outcome:** **60 passed, 0 failed, 0 skipped** (`67.46s`)
+- **Outcome:** **62 passed, 0 failed, 0 skipped** (`101.57s`)
 
 | Test Module | Cases | What Was Verified | Status |
 |---|---:|---|---|
 | `tests/test_config.py` | 15 | Valid YAML + env origin merge; rejection of invalid image sizes, thresholds, max detections, CPU+FP16, remote checkpoint URLs, missing weights outside `ALLOWED_MODEL_DIRS`, embedded YAML secrets, empty mappings | **PASS** |
-| `tests/test_download_weights.py` | 3 | Atomic `.part` download, SHA-256 verification, cleanup on hash/HTTP failure, preservation of existing valid weights | **PASS** |
-| `tests/test_image_loader.py` | 10 | URL query sanitization; credential stripping across S3 redirects and unrelated same-origin `/api/` paths; Label Studio PAT refresh exchange & retry; SSRF blocking (`file://`, metadata `169.254.169.254`, private DNS); timeout/size/pixel/decode guards; proxy-env bypass immunity; implicit-port (`80`/`443`) & explicit-port DNS IP pinning with real adapter TCP & TLS `HTTPSConnectionPool` checks and missing-pin fail-safe | **PASS** |
+| `tests/test_download_weights.py` | 3 | Atomic `.part` download, POSIX `0o644` permissions (`mkstemp` `0o600` override check), SHA-256 verification, cleanup on hash/HTTP failure, preservation of existing valid weights | **PASS** |
+| `tests/test_image_loader.py` | 11 | URL query sanitization; credential stripping across S3 redirects and unrelated same-origin `/api/` paths; Label Studio PAT refresh exchange & retry; SSRF blocking (`file://`, metadata `169.254.169.254`, private DNS); timeout/size/pixel/decode guards; proxy-env bypass immunity; implicit-port (`80`/`443`) & explicit-port DNS IP pinning (`HTTPSConnectionPool` + TCP sockets); validated multi-IP connect failover & mixed private DNS rejection | **PASS** |
 | `tests/test_inference_m1.py` | 15 | Side-effect-free device resolution; CPU FP32 (`yolov7.pt`, `yolov7-tiny.pt`) and CUDA FP32/FP16 inference; CPU FP16 rejection; upstream `detect.py` coordinate/IoU/confidence parity (`bus.jpg`, `horses.jpg`); EXIF orientation preservation; blank 0-detection & invalid checkpoint errors | **PASS** |
 | `tests/test_label_mapping.py` | 3 | Many-to-one mapping, unmapped class omission, synthetic non-COCO checkpoint metadata, case-sensitive target validation | **PASS** |
 | `tests/test_predictions.py` | 8 | Landscape, portrait, square pixel-to-percentage conversion; rejection of non-finite/out-of-bounds/zero-area boxes; empty vs mapped result envelopes | **PASS** |
-| `tests/test_service_m2.py` | 6 | 503 uninitialized readiness, missing checkpoint startup failure, runtime model swap & rollback, threshold tuning (`conf`, `iou`), synthetic single-class non-COCO prediction, invalid XML rejection, Basic Auth enforcement (`REQUIRE_BASIC_AUTH=true`), `backend.healthcheck`, HTTP 500 traceback/secret suppression | **PASS** |
+| `tests/test_service_m2.py` | 7 | 503 uninitialized readiness, missing checkpoint startup failure, runtime model swap & rollback, threshold tuning (`conf`, `iou`), synthetic single-class non-COCO prediction, invalid XML rejection, Basic Auth enforcement (`REQUIRE_BASIC_AUTH=true`), `backend.healthcheck`, HTTP 500 traceback/secret suppression, stdlib `scripts/smoke_test.py` (`--env-file`, `--health-only`, `Person`/`Vehicle` defaults) | **PASS** |
 
 ---
 
-## 3. Clean Isolated Installation & CPU/GPU Smoke Results (Milestone 4 Release Check)
+## 3. Clean Isolated Installation, Linux Permission & CPU/GPU Smoke Results
 
-Executed from a fresh temporary isolated directory containing only repository deliverables (`.env`, local weights, `.venv`, and local clones excluded before running):
+Executed from a fresh temporary isolated checkout (`ls_yolov7_handoff_*`), with host helper scripts running inside bare `python:3.11-slim` (`assert find_spec("requests") is None`, zero host pip packages) and `configs/model.yaml` / `.env` created per `INSTALLATION.md`:
 
 | Check | Command / Scenario | Observed Result | Status |
 |---|---|---|---|
-| Public weights download | `python scripts/download_public_weights.py --weights yolov7.pt yolov7-tiny.pt` | Both downloaded & SHA-256 verified cleanly | **PASS** |
-| Clean CPU Docker build (secret-free) | `docker compose build yolov7-backend` | Built cleanly (`REQUIRE_BASIC_AUTH` runtime check avoids build-time secret interpolation) | **PASS** |
-| `REQUIRE_BASIC_AUTH=true` refusal | Container started with `REQUIRE_BASIC_AUTH=true` & empty auth vars | Exited `1` with `ConfigError` | **PASS** |
-| CPU container `/health` + public HTTPS smoke | `docker compose up -d yolov7-backend` + `scripts/smoke_test.py` | Unauth `/health`=`401`; Auth `/health`=`200` (`ready=True`); HTTPS implicit-port `bus.jpg` → `5` detections (`Vehicle(0.96), Person(0.95)...`); RAM `720.3 MiB` | **PASS** |
-| Config-only replacement (`yolov7-tiny.pt`) | Updated `configs/model.yaml` → `yolov7-tiny-d1` + `--force-recreate` | `[HEALTH PASS]`, `[PREDICT PASS] model_version=yolov7-tiny-d1 regions=5` | **PASS** |
-| Config-only rollback (`yolov7.pt`) | Restored `/models/yolov7.pt` → `yolov7-public-v1-r2` + `--force-recreate` | `[HEALTH PASS]`, `[PREDICT PASS] model_version=yolov7-public-v1-r2 regions=5` | **PASS** |
-| GPU Docker smoke (`cuda:0`, `cu118`) | `docker compose --profile gpu up -d yolov7-backend-gpu` + `smoke_test.py` | `[HEALTH PASS] device=cuda:0 fp16=False`; `[PREDICT PASS] regions=5`; RAM `4.751 GiB`, VRAM `1680 MiB` | **PASS** |
+| Bare Linux public weights download & POSIX permissions | `python:3.11-slim` (`requests` absent, Linux `umask 0o077`) + `scripts/download_public_weights.py` | `yolov7.pt` & `yolov7-tiny.pt` SHA-256 verified; real Linux `stat` confirmed `0o644` readable by container `UID/GID 10001`; `0o600` (`root:root`) reproduced `PermissionError`; least-privilege private `root:10001` (`0750` dir / `0640` file) readable by `10001` and blocked (`PermissionError`) for `nobody` | **PASS** |
+| Container checkpoint inspection (no host PyTorch) | `docker run --rm --read-only ... -e PYTHONPATH=/opt/yolov7 ... torch.load('/models/yolov7-tiny.pt', ...)` | `CHECKPOINT_NAMES_COUNT: 80 SAMPLE: ['person', 'bicycle', 'car', 'motorcycle', 'airplane']` | **PASS** |
+| Clean CPU Docker build & `REQUIRE_BASIC_AUTH=true` refusal | `docker compose build yolov7-backend` & empty-auth startup check | Secret-free build succeeded; empty Basic Auth under `REQUIRE_BASIC_AUTH=true` exited `1` (`ConfigError`) | **PASS** |
+| Active `configs/model.yaml` + `/health` + bare-Python HTTPS smoke | `docker compose up -d yolov7-backend` + `docker exec ... backend.healthcheck` + `smoke_test.py --env-file .env --min-detections 4` | Container `healthy`; `/health` exit `0`; `smoke_test.py` returned `model_version=yolov7-public-v1`, `regions=5` (`Vehicle(0.96), Person(0.95)...`) via HTTPS `bus.jpg` (multi-IP failover bypassed blocked CDN IP) | **PASS** |
+| Config-only edit & replacement (`configs/model.yaml`) | Changed `configs/model.yaml` (`yolov7-tiny.pt` / `yolov7-tiny-cfg-edit`) + `--force-recreate` | `smoke_test.py` reported `model_version=yolov7-tiny-cfg-edit`, `regions=5` (`Person(0.91), Vehicle(0.90)...`) | **PASS** |
+| Config-only rollback (`configs/model.yaml`) | Restored `configs/model.yaml` (`yolov7.pt` / `yolov7-public-v1-rollback`) + `--force-recreate` | `smoke_test.py` reported `model_version=yolov7-public-v1-rollback`, `regions=5` | **PASS** |
+| GPU Docker smoke (`cuda:0`, `cu118`) + index override config check | `docker compose --profile gpu up -d yolov7-backend-gpu` + `smoke_test.py --env-file .env`; `TORCH_INDEX_URL=...cu126 docker compose --profile gpu config` | Container `healthy`; `device=cuda:0`, `regions=5`; Compose `TORCH_INDEX_URL` overrode GPU build args cleanly | **PASS** |
+| Patched CPU runtime evaluation (`torch==2.15.0+cpu`, `torchvision==0.29.1+cpu`) | Built `cpu-eval` with `--build-arg TORCH_VERSION=2.15.0 --build-arg TORCHVISION_VERSION=0.29.1` | `pip check` clean; `pip-audit` clean on PyPI deps; `0` OSV advisories on `2.15.0`/`0.29.1`; WSGI `/health`=`200` (`ready=True`), `yolov7.pt` inference=`200` (`regions=5`) | **PASS (Evaluated)** |
 | Isolated Label Studio `1.23.0` end-to-end smoke | `docker-compose.ls-dev.yml` + `POST /api/ml/` + native Data Manager `retrieve_tasks_predictions` | `state=CO`, `model_version=yolov7-public-v1`, `detections=5`, `score=0.9036` | **PASS** |
 
 Benchmark timing range measured locally via `scripts/verify_milestone1.py` (`torch==2.7.1+cu118`, 6 official YOLOv7 images):
@@ -124,7 +126,7 @@ Checking standard PyPI versions directly against `https://api.osv.dev/v1/query` 
 - **`torchvision 0.22.1`:** `0` OSV advisories found.
 - **`torch 2.7.1`:** Preserved as default verified baseline because `2.7.1` is the final PyTorch release published on the official CUDA `11.8` (`+cu118`) wheel index compatible with local NVIDIA Driver `537.70`. OSV lists **11 advisories** against `torch==2.7.1` (`CVE-2026-24747` on untrusted `weights_only=True` checkpoints, `CVE-2025-3730`, `CVE-2025-3001`, `CVE-2025-3000`, `CVE-2025-2999`, `CVE-2025-55551`, `CVE-2025-55552`, `CVE-2025-55554`, `CVE-2026-4538`), whereas `torch>=2.13.0` (`2.13.0`, `2.14.0`, `2.15.0`) reports **0 OSV advisories**.
 - **Operational Mitigations Active Today:** `model.weights` accepts only operator-mounted local files inside `ALLOWED_MODEL_DIRS` (zero untrusted uploads or remote checkpoint URLs), backend `/predict` invokes forward inference only (no `torch.jit.script`, `lstm_cell`, or `unpack_sequence` on untrusted inputs), and Basic Auth + TLS reverse proxy + non-root `read_only: true` containerization restrict runtime attack surface.
-- **Recommended AWS Action:** Once your target AWS compute service is confirmed (CPU-only instances or GPU instances with current AWS NVIDIA drivers `>=560+`), evaluate bumping `TORCH_VERSION` / `TORCHVISION_VERSION` build-args to PyTorch `>=2.13` + compatible `torchvision` against the exact target AWS host and re-run `pip check` and `smoke_test.py`.
+- **Recommended AWS Action:** Once your target AWS compute service is confirmed (CPU-only instances or GPU instances with current AWS NVIDIA drivers `>=560+`), evaluate bumping `TORCH_VERSION` / `TORCHVISION_VERSION` build-args to PyTorch `>=2.13` + compatible `torchvision` against the exact target AWS host and re-run `pip check` and `smoke_test.py`. Notice **`torch==2.15.0+cpu` + `torchvision==0.29.1+cpu`** (`2.63 GB` image) was independently built and runtime-verified during final handoff review (`pip check` clean, `pip-audit` clean for PyPI deps, `0` OSV advisories on `2.15.0`/`0.29.1`, WSGI `/health` `200`, `yolov7.pt` inference returning `5` regions). Neither the baseline `2.7.1` image nor `2.15.0+cpu` is claimed vulnerability-free because non-PyPI components (`label-studio-ml`) are skipped by automated PyPI scanners.
 
 ---
 

@@ -21,11 +21,16 @@ Use this reference to diagnose build, startup, GPU, authentication, image retrie
 - **Container exits immediately or `STATUS` stays `unhealthy`:**
   - Inspect logs cleanly (sensitive tokens/queries are automatically filtered):
     ```bash
+    # CPU container:
     docker logs --tail 100 label-studio-yolov7-backend
+    # OR GPU container:
+    docker logs --tail 100 label-studio-yolov7-backend-gpu
     ```
-- **Missing checkpoint (`ConfigError: Configured model.weights does not exist` or `outside ALLOWED_MODEL_DIRS`):**
-  - Ensure the `.pt` file exists in host `./models/` and `model.weights` in `configs/model.yaml` points to `/models/<filename>.pt` (inside `ALLOWED_MODEL_DIRS=/models`).
-  - Verify read permissions for non-root UID `10001` (`chmod 644 models/*.pt`).
+- **Missing checkpoint (`ConfigError: Configured model.weights does not exist`, `outside ALLOWED_MODEL_DIRS`, or `PermissionError`):**
+  - Ensure the `.pt` file exists in host `./models/` and `model.weights` in `configs/model.yaml` points to `/models/<filename>.pt` (inside `ALLOWED_MODEL_DIRS=/models`), and `.env` points `MODEL_CONFIG_FILE=./configs/model.yaml`.
+  - Ensure container `UID/GID 10001` (`appuser`) can traverse `./models` and read the checkpoint without running the container as `root`:
+    - Public weights (`scripts/download_public_weights.py`): sets `0644` cleanly (`chmod 0755 models` if directory was stricter).
+    - Private checkpoints: avoid world-readable permissions (`644`/`777`); assign `sudo chgrp 10001 models models/best.pt && sudo chmod 0750 models && sudo chmod 0640 models/best.pt`.
 - **Incompatible checkpoint (`CheckpointLoadError` / `AttributeError` / missing `stride` or `names`):**
   - Only **original WongKinYiu YOLOv7** `.pt` checkpoints are supported (`models/experimental.py:attempt_load`). Ultralytics YOLOv8/YOLO11 or Hugging Face weights will fail cleanly at startup.
 - **Invalid configuration (`ConfigError`):**
@@ -54,17 +59,23 @@ Use this reference to diagnose build, startup, GPU, authentication, image retrie
 ## 4. Health Check, Authentication & Connection Errors
 
 - **Docker healthcheck failing (`unhealthy`):**
-  - Run the healthcheck manually inside the running container:
+  - Run the authenticated healthcheck inside the running container (reads Basic Auth from container env without exposing passwords on CLI):
     ```bash
+    # CPU container:
     docker exec label-studio-yolov7-backend python -m backend.healthcheck ; echo "exit=$?"
+    # OR GPU container:
+    docker exec label-studio-yolov7-backend-gpu python -m backend.healthcheck ; echo "exit=$?"
     ```
   - Wait out `start_period=30s` if model loading takes ~15–25s on cold start.
 - **HTTP `401 Unauthorized` from `/health` or `/predict`:**
-  - Backend Basic Auth is enabled; verify Label Studio's Model Settings **Basic Auth user / pass** (or `curl -u user:pass`) match `ML_SERVER_BASIC_AUTH_USER` and `ML_SERVER_BASIC_AUTH_PASS` in `.env` / Secret Manager.
+  - Backend Basic Auth is enabled; verify Label Studio's Model Settings **Basic Auth user / pass** match `ML_SERVER_BASIC_AUTH_USER` and `ML_SERVER_BASIC_AUTH_PASS` in `.env` / Secrets Manager.
 - **Label Studio cannot connect to backend (`ConnectionError` / timeout during Settings → Model → Save):**
   - Verify Label Studio server (e.g., Cloud Run) can reach the backend's HTTPS URL via DNS and VPC/firewall/security groups (see [`docs/AWS_DEPLOYMENT.md`](./AWS_DEPLOYMENT.md)).
   - Inside `docker-compose.ls-dev.yml`, use `http://yolov7-backend:9090` (not `http://localhost:9090`).
-  - Confirm `curl -fsS -u <user>:<pass> https://<backend-domain>/health` returns HTTP `200` with `"ready": true` from an authorized network path.
+  - Verify `/health` (`HTTP 200`, `"ready": true`) from an authorized host without exposing credentials in shell arguments:
+    ```bash
+    python3 scripts/smoke_test.py --env-file .env --url https://<backend-domain> --health-only
+    ```
 
 ---
 
@@ -75,7 +86,7 @@ Use this reference to diagnose build, startup, GPU, authentication, image retrie
   - Check token type: Label Studio `1.23.0` enables **Personal Access Tokens (JWT refresh tokens)** by default and disables Legacy Tokens by default (`legacy_api_tokens_enabled=False`). Supplying a disabled Legacy Token yields `HTTP 401`; generate a Personal Access Token in Label Studio **Account & Settings → Personal Access Tokens**, or inspect Organization JWT settings.
   - If your JWT PAT expired, rotate `LABEL_STUDIO_API_KEY` and restart the container.
 - **`ImageOriginError: Image URL origin is not in configured trusted origins`:**
-  - Add the exact origin (`https://your-cdn.example.com`) or S3 wildcard (`https://*.s3.us-east-1.amazonaws.com`) to `IMAGE_ALLOWED_ORIGINS` or `image_retrieval.allowed_origins` in YAML.
+  - Add the exact bucket/CDN origin (for example `https://<your-bucket>.s3.<region>.amazonaws.com`) to `IMAGE_ALLOWED_ORIGINS` or `image_retrieval.allowed_origins` in YAML. Prefer exact origins in production rather than broad wildcards.
 - **`ImageRetrievalError` on presigned S3 URL (`HTTP 403`):**
   - Presigned URLs expire quickly if stale or mis-synced with system clock (`ntpd`/`chrony`). Trigger **Retrieve Predictions** again so Label Studio issues a fresh `/tasks/{id}/presign/` redirect, and verify S3 bucket IAM policy permits `s3:GetObject`.
   - Confirm no corporate HTTP proxy (`HTTP_PROXY`/`HTTPS_PROXY`) is expected (the backend disables ambient proxies by design via `trust_env=False`).
@@ -87,7 +98,7 @@ Use this reference to diagnose build, startup, GPU, authentication, image retrie
 ## 6. Class Mapping, XML & Prediction Display Issues
 
 - **`LabelMappingError: Configured label_mapping references model class(es) not present in loaded checkpoint`:**
-  - Inspect `ckpt['model'].names` on your `.pt` file and match key spelling/casing strictly in `configs/model.yaml`.
+  - Inspect `names` directly with the backend container (see command in [`docs/MODEL_REPLACEMENT.md`](./MODEL_REPLACEMENT.md)) and match key spelling/casing strictly in `configs/model.yaml`.
 - **`LabelMappingError: Configured target label(s) do not exist in Label Studio labeling config`:**
   - Check spelling and capitalization between `label_mapping` target values (e.g., `Vehicle` vs `vehicle`) and your `<Label value="..."/>` elements in Label Studio XML.
 - **Valid image produces 0 predictions (`Predictions: 0` or empty result list `[]`):**

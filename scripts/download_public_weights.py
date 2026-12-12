@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import stat
 import sys
 import tempfile
 import urllib.request
 from pathlib import Path
 
 DEFAULT_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+PUBLIC_WEIGHT_FILE_MODE = 0o644
 
 PUBLIC_WEIGHTS: dict[str, dict[str, str]] = {
     "yolov7.pt": {
@@ -37,6 +39,22 @@ def compute_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
+def _warn_if_unreadable_by_container(path: Path, *, is_dir: bool) -> None:
+    """Warn on POSIX hosts if non-owner users/group (e.g. UID/GID 10001) lack read access."""
+    if os.name != "posix":
+        return
+    mode = stat.S_IMODE(path.stat().st_mode)
+    required_mask = 0o055 if is_dir else 0o044
+    if (mode & required_mask) == 0:
+        kind = "Directory" if is_dir else "Checkpoint"
+        advice = "chmod 0755" if is_dir else "chmod 0644 (public) or chgrp 10001 + chmod 0640 (private)"
+        print(
+            f"[WARN] {kind} {path} has mode {oct(mode)}; non-root container UID/GID 10001 may get "
+            f"PermissionError unless granted read/traverse access ({advice}).",
+            file=sys.stderr,
+        )
+
+
 def download_checkpoint(
     name: str,
     models_dir: Path,
@@ -48,9 +66,9 @@ def download_checkpoint(
 ) -> Path:
     """Download an approved public YOLOv7 checkpoint atomically.
 
-    Verification happens on the temporary file before replacing any existing
-    destination file, preserving a valid checkpoint if the download or
-    checksum check fails.
+    Verification happens on the temporary file before applying safe read-only
+    non-owner permissions (0o644 on POSIX) and replacing any existing destination
+    file, preserving a valid checkpoint if the download or checksum check fails.
     """
     if name not in PUBLIC_WEIGHTS:
         supported = ", ".join(sorted(PUBLIC_WEIGHTS))
@@ -61,6 +79,7 @@ def download_checkpoint(
     expected_sha256 = (expected_sha256_override or spec["sha256"]).lower()
 
     models_dir.mkdir(parents=True, exist_ok=True)
+    _warn_if_unreadable_by_container(models_dir, is_dir=True)
     dest = models_dir / name
 
     if dest.exists() and not force:
@@ -70,6 +89,7 @@ def download_checkpoint(
                 f"Existing file {dest} failed SHA-256 check: "
                 f"expected {expected_sha256}, got {actual_sha}"
             )
+        _warn_if_unreadable_by_container(dest, is_dir=False)
         print(f"Checkpoint ready: {dest} ({dest.stat().st_size} bytes, sha256={actual_sha})")
         return dest
 
@@ -94,6 +114,9 @@ def download_checkpoint(
                 f"expected {expected_sha256}, got {actual_sha}"
             )
 
+        # tempfile.mkstemp() defaults to 0o600 on POSIX, preventing container UID/GID 10001
+        # from reading mounted public weights under read-only binds.
+        os.chmod(temp_path, PUBLIC_WEIGHT_FILE_MODE)
         os.replace(temp_path, dest)
     except Exception:
         temp_path.unlink(missing_ok=True)

@@ -522,3 +522,87 @@ def test_healthcheck_and_sanitized_errors(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_smoke_test_stdlib_env_file_and_person_vehicle_defaults(
+    tmp_path: Path,
+    public_image_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import sys
+    from werkzeug.serving import make_server
+    from scripts import smoke_test
+
+    assert "requests" not in sys.modules or smoke_test.DEFAULT_LABELS == ("Person", "Vehicle")
+    assert smoke_test.DEFAULT_LABELS == ("Person", "Vehicle")
+
+    _, w_tiny, _ = _require_assets()
+    monkeypatch.setenv("MODEL_DIR", str(tmp_path / "ls_cache"))
+    cfg_path = _write_config(
+        tmp_path / "model.yaml",
+        weights=w_tiny,
+        version="yolov7-tiny-smoke",
+        origin=public_image_server,
+    )
+    monkeypatch.setenv("ML_SERVER_BASIC_AUTH_USER", "smokeuser")
+    monkeypatch.setenv("ML_SERVER_BASIC_AUTH_PASS", "smokepass")
+    reset_runtime_for_tests()
+    app = create_app(initialize_model=True, config_path=cfg_path)
+
+    # Ensure --env-file provides credentials without exposing password on CLI flags or host env.
+    monkeypatch.delenv("ML_SERVER_BASIC_AUTH_USER", raising=False)
+    monkeypatch.delenv("ML_SERVER_BASIC_AUTH_PASS", raising=False)
+    monkeypatch.delenv("BASIC_AUTH_USER", raising=False)
+    monkeypatch.delenv("BASIC_AUTH_PASS", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        'ML_SERVER_BASIC_AUTH_USER=smokeuser\nML_SERVER_BASIC_AUTH_PASS="smokepass"\n',
+        encoding="utf-8",
+    )
+
+    server = make_server("127.0.0.1", 0, app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        rc_health = smoke_test.run_smoke_test(
+            argparse.Namespace(
+                url=base_url,
+                image=f"{public_image_server}/bus.jpg",
+                image_field="image",
+                from_name="label",
+                to_name="image",
+                labels=",".join(smoke_test.DEFAULT_LABELS),
+                project="smoke.1",
+                min_detections=1,
+                timeout=10.0,
+                auth_user="",
+                auth_pass="",
+                env_file=env_file,
+                health_only=True,
+            )
+        )
+        assert rc_health == 0
+
+        rc_pred = smoke_test.run_smoke_test(
+            argparse.Namespace(
+                url=base_url,
+                image=f"{public_image_server}/bus.jpg",
+                image_field="image",
+                from_name="label",
+                to_name="image",
+                labels=",".join(smoke_test.DEFAULT_LABELS),
+                project="smoke.1",
+                min_detections=2,
+                timeout=15.0,
+                auth_user="",
+                auth_pass="",
+                env_file=env_file,
+                health_only=False,
+            )
+        )
+        assert rc_pred == 0
+    finally:
+        server.shutdown()
+        server.server_close()

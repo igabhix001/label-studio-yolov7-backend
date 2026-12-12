@@ -53,14 +53,17 @@ Label Studio Prediction Response (model_version + RectangleLabels regions)
    python3 scripts/download_public_weights.py --weights yolov7.pt yolov7-tiny.pt
    ```
 
-2. **Create external `.env` and configuration files (never commit secrets):**
+   *(Downloads atomically, verifies SHA-256, and sets `0644` read permissions so non-root container UID/GID `10001` can read public weights on Linux. For private checkpoints, restrict ownership via group `10001` and `chmod 0640`—see [`docs/MODEL_REPLACEMENT.md`](./docs/MODEL_REPLACEMENT.md).)*
+
+2. **Create active configuration and environment files (never commit secrets):**
 
    ```bash
    cp .env.example .env
    cp configs/model.example.yaml configs/model.yaml
+   chmod 600 .env
    ```
 
-   Edit `.env` to set strong credentials for `ML_SERVER_BASIC_AUTH_USER` and `ML_SERVER_BASIC_AUTH_PASS` (mandatory in `docker-compose.yml`), plus `LABEL_STUDIO_URL`, `LABEL_STUDIO_API_KEY`, and `IMAGE_ALLOWED_ORIGINS`.
+   `.env.example` sets `MODEL_CONFIG_FILE=./configs/model.yaml`, matching the active file mounted read-only at `/app/config/model.yaml`. Edit `.env` to set strong credentials for `ML_SERVER_BASIC_AUTH_USER` and `ML_SERVER_BASIC_AUTH_PASS` (mandatory in `docker-compose.yml`), plus `LABEL_STUDIO_URL`, `LABEL_STUDIO_API_KEY`, and your exact approved `IMAGE_ALLOWED_ORIGINS`.
 
 3. **Build and start either the CPU or GPU service:**
 
@@ -69,17 +72,25 @@ Label Studio Prediction Response (model_version + RectangleLabels regions)
    docker compose build yolov7-backend
    docker compose up -d yolov7-backend
 
-   # OR GPU deployment (NVIDIA Container Toolkit required)
+   # OR GPU deployment (NVIDIA Container Toolkit required; defaults to cu118)
    docker compose --profile gpu build yolov7-backend-gpu
    docker compose --profile gpu up -d yolov7-backend-gpu
    ```
 
-4. **Verify health and run the public-image smoke test:**
+4. **Verify health and run the public-image smoke test (CPU or GPU):**
 
    ```bash
+   # Wait ~20-30s for weights to load, then verify container readiness without putting passwords in CLI args:
+   # CPU:
    docker inspect -f '{{.State.Health.Status}}' label-studio-yolov7-backend
-   ML_SERVER_BASIC_AUTH_USER=<user> ML_SERVER_BASIC_AUTH_PASS=<pass> \
-     python3 scripts/smoke_test.py --url http://127.0.0.1:9090 --min-detections 4
+   docker exec label-studio-yolov7-backend python -m backend.healthcheck
+
+   # OR GPU:
+   docker inspect -f '{{.State.Health.Status}}' label-studio-yolov7-backend-gpu
+   docker exec label-studio-yolov7-backend-gpu python -m backend.healthcheck
+
+   # Run public-image prediction smoke test using host python3 (zero external pip deps) + .env credentials:
+   python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --min-detections 4
    ```
 
 > `docker-compose.yml` binds `127.0.0.1:9090` by default (`BIND_ADDRESS=127.0.0.1`) so the service is exposed only behind an HTTPS reverse proxy or private VPC load balancer. Use [`docker-compose.ls-dev.yml`](./docker-compose.ls-dev.yml) only for isolated local development alongside Label Studio `1.23.0`.
@@ -122,7 +133,7 @@ label-studio-yolov7-backend/
 │   ├── setup_yolov7.py              # Clones pinned WongKinYiu/yolov7 checkout & applies patch
 │   ├── smoke_test.py                # CLI /health + /predict validation script
 │   └── verify_milestone1.py         # Direct inference check across sample images
-├── tests/                           # Pytest automated regression & security suite (60 tests)
+├── tests/                           # Pytest automated regression & security suite
 ├── docs/                            # Operational guides, test report, and milestone evidence
 ├── Dockerfile                       # Hardened non-root multi-stage-friendly image build
 ├── docker-compose.yml               # Production-hardened CPU/GPU service definitions

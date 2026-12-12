@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import os
+import stat
 import threading
 import urllib.error
 from pathlib import Path
@@ -60,6 +62,9 @@ def test_atomic_download_succeeds_with_matching_checksum(tmp_path: Path) -> None
     assert dest == tmp_path / "yolov7-tiny.pt"
     assert dest.read_bytes() == payload
     assert [p.name for p in tmp_path.iterdir()] == ["yolov7-tiny.pt"]
+    if os.name == "posix":
+        # Must not stay 0o600 from tempfile.mkstemp() so non-root container UID/GID 10001 can read it.
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o644
 
 
 def test_failed_checksum_cleans_temp_and_preserves_existing_valid_checkpoint(

@@ -176,8 +176,10 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, all
     return False
 
 
-def _resolve_and_validate_host(hostname: str, port: int, *, allow_explicit_local: bool) -> str:
-    """Resolve hostname once, reject disallowed IPs, and return a validated IP literal."""
+def _resolve_and_validate_hosts(
+    hostname: str, port: int, *, allow_explicit_local: bool
+) -> tuple[str, ...]:
+    """Resolve hostname once, reject if any IP is disallowed, and return validated IP literals."""
     lowered = hostname.lower()
     if lowered in _BLOCKED_METADATA_HOSTS:
         raise ImageOriginError(f"Blocked cloud metadata host: '{hostname}'.")
@@ -190,7 +192,7 @@ def _resolve_and_validate_host(hostname: str, port: int, *, allow_explicit_local
     if literal_ip is not None:
         if _is_disallowed_ip(literal_ip, allow_non_public=allow_explicit_local):
             raise ImageOriginError(f"Blocked target IP address: '{hostname}'.")
-        return str(literal_ip)
+        return (str(literal_ip),)
 
     try:
         addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
@@ -214,7 +216,15 @@ def _resolve_and_validate_host(hostname: str, port: int, *, allow_explicit_local
         else:
             validated_other.append(str(ip_obj))
 
-    return (validated_v4 or validated_other)[0]
+    deduped = tuple(dict.fromkeys(validated_v4 + validated_other))
+    return deduped
+
+
+def _resolve_and_validate_host(hostname: str, port: int, *, allow_explicit_local: bool) -> str:
+    """Resolve hostname once, reject disallowed IPs, and return the primary validated IP literal."""
+    return _resolve_and_validate_hosts(
+        hostname, port, allow_explicit_local=allow_explicit_local
+    )[0]
 
 
 def _host_is_explicitly_local_trusted(hostname: str, trusted_origins: Iterable[str]) -> bool:
@@ -413,7 +423,7 @@ class SecureImageLoader:
                 "LABEL_STUDIO_URL must be configured to exchange Personal Access Tokens."
             )
         refresh_url = concat_urls(self.label_studio_url, "/api/token/refresh/")
-        pinned_ip = self._validate_http_target(refresh_url)
+        candidate_ips = self._validate_http_targets(refresh_url)
         parsed = urlparse(refresh_url)
         port = _normalize_port(parsed.port, parsed.scheme)
         safe_refresh_url = sanitize_url(refresh_url)
@@ -425,14 +435,18 @@ class SecureImageLoader:
             "Host": parsed.netloc,
         }
         try:
-            with self._pinned_host_context(parsed.hostname or "", port, pinned_ip):
-                resp = self._session.post(
-                    refresh_url,
-                    json={"refresh": refresh_token},
-                    headers=headers,
-                    timeout=timeout,
-                    allow_redirects=False,
-                )
+            resp = self._request_with_validated_pins(
+                "POST",
+                refresh_url,
+                safe_url=safe_refresh_url,
+                hostname=parsed.hostname or "",
+                port=port,
+                candidate_ips=candidate_ips,
+                headers=headers,
+                timeout=timeout,
+                json={"refresh": refresh_token},
+                allow_redirects=False,
+            )
         except requests.exceptions.Timeout as exc:
             raise ImageTimeoutError(
                 f"Label Studio token refresh timed out at '{safe_refresh_url}'."
@@ -519,7 +533,7 @@ class SecureImageLoader:
             return headers, used_pat_refresh
         return headers, False
 
-    def _validate_http_target(self, target_url: str) -> str | None:
+    def _validate_http_targets(self, target_url: str) -> tuple[str, ...]:
         parsed = urlparse(target_url)
         scheme = parsed.scheme.lower()
         if scheme not in {"http", "https"} or not parsed.hostname:
@@ -543,8 +557,54 @@ class SecureImageLoader:
         port = _normalize_port(parsed.port, scheme)
         allow_local = _host_is_explicitly_local_trusted(parsed.hostname, self.trusted_origins)
         if self._dns_validator is not None:
-            return self._dns_validator(parsed.hostname, port, allow_local)
-        return _resolve_and_validate_host(parsed.hostname, port, allow_explicit_local=allow_local)
+            pinned = self._dns_validator(parsed.hostname, port, allow_local)
+            return (pinned,) if pinned else ()
+        return _resolve_and_validate_hosts(parsed.hostname, port, allow_explicit_local=allow_local)
+
+    def _validate_http_target(self, target_url: str) -> str | None:
+        targets = self._validate_http_targets(target_url)
+        return targets[0] if targets else None
+
+    def _request_with_validated_pins(
+        self,
+        method: str,
+        url: str,
+        *,
+        safe_url: str,
+        hostname: str,
+        port: int,
+        candidate_ips: tuple[str, ...],
+        timeout: tuple[float, float],
+        **request_kwargs,
+    ) -> requests.Response:
+        """Issue an HTTP request pinned to validated IPs, failing over only on connect failure."""
+        if not candidate_ips:
+            with self._pinned_host_context(hostname, port, None):
+                return self._session.request(method, url, timeout=timeout, **request_kwargs)
+
+        connect_budget = timeout[0]
+        if len(candidate_ips) > 1:
+            connect_budget = min(timeout[0], max(0.05, min(5.0, self.config.timeout_seconds / 2.0)))
+
+        for idx, pinned_ip in enumerate(candidate_ips):
+            attempt_timeout = (connect_budget, timeout[1]) if idx + 1 < len(candidate_ips) else timeout
+            try:
+                with self._pinned_host_context(hostname, port, pinned_ip):
+                    return self._session.request(
+                        method, url, timeout=attempt_timeout, **request_kwargs
+                    )
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as exc:
+                if idx + 1 >= len(candidate_ips):
+                    raise
+                logger.debug(
+                    "Connect failed on pinned candidate #%d (%s) for '%s'; trying next validated IP",
+                    idx + 1,
+                    exc.__class__.__name__,
+                    safe_url,
+                )
+        raise ImageRetrievalError(f"No reachable IP endpoints for '{safe_url}'.")
 
     def resolve_reference(self, reference: str, *, task_id: int | str | None = None) -> tuple[str, bool]:
         """Resolve a Label Studio task image reference to a validated HTTP(S) URL.
@@ -627,7 +687,7 @@ class SecureImageLoader:
         timeout = (min(10.0, self.config.timeout_seconds), self.config.timeout_seconds)
 
         for hop in range(_MAX_REDIRECTS + 1):
-            pinned_ip = self._validate_http_target(current_url)
+            candidate_ips = self._validate_http_targets(current_url)
             parsed = urlparse(current_url)
             port = _normalize_port(parsed.port, parsed.scheme)
             safe_target = sanitize_url(current_url)
@@ -646,14 +706,18 @@ class SecureImageLoader:
                 headers["Host"] = parsed.netloc
 
                 try:
-                    with self._pinned_host_context(parsed.hostname or "", port, pinned_ip):
-                        response = self._session.get(
-                            current_url,
-                            headers=headers,
-                            timeout=timeout,
-                            stream=True,
-                            allow_redirects=False,
-                        )
+                    response = self._request_with_validated_pins(
+                        "GET",
+                        current_url,
+                        safe_url=safe_target,
+                        hostname=parsed.hostname or "",
+                        port=port,
+                        candidate_ips=candidate_ips,
+                        headers=headers,
+                        timeout=timeout,
+                        stream=True,
+                        allow_redirects=False,
+                    )
                 except requests.exceptions.Timeout as exc:
                     raise ImageTimeoutError(
                         f"Image retrieval timed out after {self.config.timeout_seconds}s for '{safe_target}'."

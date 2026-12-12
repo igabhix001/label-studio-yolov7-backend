@@ -4,6 +4,9 @@
 # Connects Label Studio (1.23.0) and the YOLOv7 ML backend over an isolated Docker network
 # without modifying or accessing client production databases, Cloud Run, or S3 buckets.
 #
+# Prepare active configuration before starting:
+#   cp configs/model.example.yaml configs/model.yaml
+#
 # IMPORTANT: yolov7-backend (CPU) and yolov7-backend-gpu (CUDA) share port 9090.
 # Start ONLY ONE ML backend service at a time:
 #   CPU: docker compose -f docker-compose.ls-dev.yml up -d
@@ -34,7 +37,7 @@ x-ls-dev-backend-common: &ls-dev-backend-common
     ML_SERVER_BASIC_AUTH_PASS: ${ML_SERVER_BASIC_AUTH_PASS:-}
   volumes:
     - ./models:/models:ro
-    - ${MODEL_CONFIG_FILE:-./configs/model.example.yaml}:/app/config/model.yaml:ro
+    - ${MODEL_CONFIG_FILE:-./configs/model.yaml}:/app/config/model.yaml:ro
   read_only: true
   tmpfs:
     - /tmp:size=256M,mode=1777

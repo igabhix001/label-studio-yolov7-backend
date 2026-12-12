@@ -629,3 +629,62 @@ def test_actual_adapter_connection_binds_pinned_ip_on_implicit_ports(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_multi_ip_failover_uses_validated_pins_and_rejects_mixed_private_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib3.util.connection
+
+    png = _make_png_bytes(16, 16)
+    server = _start_server({"/photo.png": ("bytes", png, "image/png")})
+    try:
+        cfg = ImageRetrievalConfig(
+            timeout_seconds=5.0,
+            max_image_bytes=1_000_000,
+            max_image_pixels=10_000_000,
+            allowed_origins=("http://multi.example.com",),
+        )
+        loader = SecureImageLoader(cfg)
+
+        # Mixed public + private A records must fail immediately without attempting any connect.
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, family=0, type=0, proto=0, flags=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+            ],
+        )
+        with pytest.raises(ImageOriginError, match="disallowed IP"):
+            loader.load_image_bgr("http://multi.example.com/photo.png")
+
+        # Multiple validated public IPs: first IP times out at TCP connect, second succeeds cleanly.
+        attempted_targets: list[tuple[str, int]] = []
+        real_create_conn = urllib3.util.connection.create_connection
+        real_getaddrinfo = socket.getaddrinfo
+
+        def _fake_dns(host, port, family=0, type=0, proto=0, flags=0):
+            if host == "multi.example.com":
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", port)),
+                ]
+            return real_getaddrinfo(host, port, family, type, proto, flags)
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
+
+        def _fake_conn(address, *args, **kwargs):
+            attempted_targets.append(address)
+            if address[0] == "93.184.216.34":
+                raise TimeoutError("simulated edge timeout")
+            assert address == ("93.184.216.35", 80)
+            return real_create_conn(("127.0.0.1", server.server_port), *args, **kwargs)
+
+        monkeypatch.setattr(urllib3.util.connection, "create_connection", _fake_conn)
+        arr = loader.load_image_bgr("http://multi.example.com/photo.png")
+        assert arr.shape == (16, 16, 3)
+        assert attempted_targets == [("93.184.216.34", 80), ("93.184.216.35", 80)]
+    finally:
+        server.shutdown()
+        server.server_close()

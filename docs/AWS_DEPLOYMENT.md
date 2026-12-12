@@ -2,7 +2,7 @@
 
 This document defines the portable AWS deployment architecture and operating procedures for the Label Studio YOLOv7 ML backend.
 
-> **Deployment & Confirmation Notice:** AWS is the confirmed hosting platform, while the exact AWS compute service (for example, EC2 vs. ECS) and CPU/GPU selection remain pending client confirmation. No billable AWS resources have been provisioned. Section 2 provides a **service-agnostic Docker procedure**, Section 3 gives a **provisional EC2 deployment walkthrough (marked as an unverified target assumption)**, and Section 6 lists the remaining inputs needed to lock production configuration.
+> **Deployment & Confirmation Notice:** AWS is the confirmed hosting platform, while the exact AWS compute service (for example, standalone EC2 vs. ECS) and CPU/GPU selection remain pending client confirmation. No billable AWS resources have been provisioned. Section 3 provides a **service-agnostic Docker procedure**, Section 4 contrasts the **provisional standalone EC2 walkthrough (simplest recommended baseline)** with **AWS ALB** and **Amazon ECS** networking/health considerations, and Section 6 lists the remaining inputs needed to lock production configuration.
 
 ---
 
@@ -12,17 +12,19 @@ Based on the client's prior architecture (Label Studio on Google Cloud Run + Clo
 
 ```text
 +-----------------------------------+        HTTPS (TLS 1.2+)        +---------------------------------------+
-|   Google Cloud Run                |   + HTTP Basic Auth            |   AWS VPC / Compute Host              |
-|   Label Studio 1.23.0             | -----------------------------> |   HTTPS Reverse Proxy / ALB (:443)    |
-|   (PostgreSQL Cloud SQL state)    |                                |     └─> 127.0.0.1:9090                |
-+-----------------------------------+                                |         YOLOv7 Container (non-root)   |
-        ▲                                                            |         - /models:ro   (trusted .pt)  |
-        │ 1. Fetch media/presign URL (LS PAT / Legacy Token)         |         - /app/config/model.yaml:ro     |
-        +------------------------------------------------------------+         └─ 2. Fetch presigned S3 object |
-                                                                                   (LS auth stripped on hop)   |
-                                                                                      ▼                        |
+|   Google Cloud Run                |   + HTTP Basic Auth            |   AWS EC2 / Compute Target            |
+|   Label Studio 1.23.0             | -----------------------------> |   TLS Proxy (Host Nginx/Caddy or ALB) |
+|   (PostgreSQL Cloud SQL state)    |                                |     └─> Container :9090 (non-root)    |
++-----------------------------------+                                |         (127.0.0.1 for host proxy;    |
+        ▲                                                            |          private VPC IP for external   |
+        │ 1. Fetch media/presign URL (LS PAT / Legacy Token)         |          ALB; SG-restricted)          |
+        +------------------------------------------------------------+         - /models:ro   (trusted .pt)  |
+                                                                               - /app/config/model.yaml:ro     |
+                                                                               └─ 2. Fetch presigned S3 object |
+                                                                                  (LS auth stripped on hop)    |
+                                                                                     ▼                         |
                                                                              +--------------------------+      |
-                                                                             | AWS S3 Bucket(s)         | <----+
+                                                                             | Exact Approved S3 Bucket | <----+
                                                                              +--------------------------+
 ```
 
@@ -70,23 +72,42 @@ Steps below work consistently on any Linux Docker host (standalone EC2, or adapt
 git clone https://github.com/igabhix001/label-studio-yolov7-backend.git
 cd label-studio-yolov7-backend
 
-# Build CPU image OR GPU image (no secrets required at build time)
+# Build CPU image (verified default 2.7.1+cpu) OR GPU image (no secrets required at build time)
 docker compose build yolov7-backend
-# OR for CUDA 11.8 GPU hosts:
+
+# Optional verified patched CPU runtime build (0 OSV advisories on torch/torchvision):
+# TORCH_VERSION=2.15.0 TORCHVISION_VERSION=0.29.1 \
+#   docker compose build yolov7-backend
+
+# OR for CUDA 11.8 GPU hosts (verified baseline):
 # docker compose --profile gpu build yolov7-backend-gpu
+
+# OR override CUDA wheel index & PyTorch versions consistently for newer AWS GPUs/drivers
+# (requires validating pip check + smoke test on the target driver/GPU):
+# TORCH_INDEX_URL=https://download.pytorch.org/whl/cu126 \
+#   TORCH_VERSION=<version> TORCHVISION_VERSION=<version> \
+#   docker compose --profile gpu build yolov7-backend-gpu
 ```
 
 *(If deploying to ECS, tag and push the chosen image to a private Amazon ECR repository instead of building directly on every node.)*
 
 ### Step 3 — Prepare Model Weights (`./models`)
 
-For initial verification using public weights:
+For initial verification using public weights (sets `0644` atomically so non-root UID/GID `10001` can read them):
 
 ```bash
 python3 scripts/download_public_weights.py --weights yolov7.pt yolov7-tiny.pt
 ```
 
-For production, place your operator-approved custom YOLOv7 `.pt` checkpoint in `./models/` (e.g., `models/best.pt`, `chmod 644 models/*.pt`). Never bake private weights or `.env` files into container images.
+For production custom checkpoints (`best.pt`), do **not** run the container as `root` and do **not** leave proprietary weights world-readable (`chmod 644` / `777`) on shared hosts. Place `best.pt` in `./models/` and restrict ownership/permissions to container GID `10001` alongside read-only mounts:
+
+```bash
+sudo chgrp 10001 models models/best.pt
+sudo chmod 0750 models
+sudo chmod 0640 models/best.pt
+```
+
+Never bake private weights or `.env` files into container images.
 
 ### Step 4 — Prepare External YAML Configuration (`configs/model.yaml`)
 
@@ -104,12 +125,12 @@ chmod 600 .env
 ```
 
 Set at minimum:
-- `BIND_ADDRESS=127.0.0.1` and `PORT=9090` (never expose port `9090` directly to `0.0.0.0` without TLS termination and firewall allowlisting)
-- `MODEL_CONFIG_FILE=./configs/model.yaml`
+- `BIND_ADDRESS=127.0.0.1` and `PORT=9090` for **Pattern A** (on-host Nginx/Caddy reverse proxy). Do **not** expose `0.0.0.0:9090` without TLS and strict VPC Security Group rules. (For external **ALB** routing in **Pattern B**, `BIND_ADDRESS` must instead be the EC2 private VPC IP, restricted strictly to the ALB Security Group.)
+- `MODEL_CONFIG_FILE=./configs/model.yaml` (matches `.env.example` default and Step 4)
 - `ML_SERVER_BASIC_AUTH_USER` & `ML_SERVER_BASIC_AUTH_PASS` (**required** because `docker-compose.yml` sets `REQUIRE_BASIC_AUTH=true`)
 - `LABEL_STUDIO_URL` (external HTTPS URL of your Cloud Run Label Studio server)
 - `LABEL_STUDIO_API_KEY` (Personal Access Token JWT refresh token or approved Legacy Token)
-- `IMAGE_ALLOWED_ORIGINS` (comma-separated bucket endpoints, e.g. `https://<bucket>.s3.<region>.amazonaws.com,https://*.s3.<region>.amazonaws.com`)
+- `IMAGE_ALLOWED_ORIGINS`: Prefer **exact approved S3 bucket origin(s)** in production (e.g., `https://<your-exact-bucket>.s3.<region>.amazonaws.com`) rather than broad wildcards like `https://*.s3.amazonaws.com`
 
 > On AWS ECS or managed EC2 instances, prefer injecting `ML_SERVER_BASIC_AUTH_*` and `LABEL_STUDIO_API_KEY` from **AWS Secrets Manager** or **AWS Systems Manager Parameter Store (SecureString)** at container start instead of long-lived plaintext `.env` files.
 
@@ -122,61 +143,92 @@ docker compose up -d yolov7-backend
 # OR start GPU service (do not start both on port 9090 simultaneously):
 # docker compose --profile gpu up -d yolov7-backend-gpu
 
-# Wait ~30s for model initialization, then confirm health:
+# Wait ~30s for model initialization, then confirm health cleanly (CPU vs GPU):
+# CPU:
 docker inspect -f '{{.State.Health.Status}}' label-studio-yolov7-backend
-curl -fsS -u "${ML_SERVER_BASIC_AUTH_USER}:${ML_SERVER_BASIC_AUTH_PASS}" \
-  http://127.0.0.1:9090/health
+docker exec label-studio-yolov7-backend python -m backend.healthcheck
+
+# OR GPU:
+# docker inspect -f '{{.State.Health.Status}}' label-studio-yolov7-backend-gpu
+# docker exec label-studio-yolov7-backend-gpu python -m backend.healthcheck
 ```
 
-Run the public-image smoke test before wiring production data:
+Run public or custom smoke verification using [`scripts/smoke_test.py`](../scripts/smoke_test.py) (uses Python 3 stdlib only + `--env-file .env`, avoiding plaintext CLI passwords):
 
 ```bash
-python3 scripts/smoke_test.py \
-  --url http://127.0.0.1:9090 \
-  --auth-user "${ML_SERVER_BASIC_AUTH_USER}" \
-  --auth-pass "${ML_SERVER_BASIC_AUTH_PASS}" \
-  --labels "obstacle" \
-  --min-detections 0
-```
+# 1) Public baseline (configs/model.yaml using yolov7.pt + default Person,Vehicle mapping):
+python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --min-detections 4
 
-*(Or use `--min-detections 4 --labels Person,Vehicle` when testing `configs/model.example.yaml` + `yolov7.pt`.)*
+# 2) Custom private obstacle model (label_mapping: { obstacle: obstacle }):
+#    - bus.jpg schema/readiness check (0 detections acceptable for non-COCO obstacle classes):
+python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --labels obstacle --min-detections 0
+#    - Internal obstacle validation image (expect >=1 obstacle box):
+python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --labels obstacle --image https://<approved-internal-test-image> --min-detections 1
+```
 
 ---
 
-## 4. Provisional Amazon EC2 Example *(Pending Target Confirmation)*
+## 4. AWS Target Patterns *(Pending Client Confirmation)*
 
-**Assumptions:** Single Ubuntu 22.04/24.04 EC2 instance (`g4dn.xlarge` for GPU or `c6i.large` for CPU) inside an AWS VPC behind either an AWS Application Load Balancer (HTTPS `:443` listener with ACM certificate) or an on-host Nginx/Caddy TLS reverse proxy forwarding locally to `127.0.0.1:9090`.
+Choose the architecture matching your confirmed AWS compute target (no AWS infrastructure has been provisioned):
 
-1. **TLS Termination (Nginx reverse proxy example on EC2 host):**
-   - Terminate TLS `443` cleanly with your organization's domain certificate (ACM on ALB, or Let's Encrypt/internal CA on Nginx) and proxy `/` → `http://127.0.0.1:9090`.
-   - Set `proxy_read_timeout 120s;` (matching Gunicorn `--timeout 120`) and forward the `Authorization` header unchanged so Basic Auth validation succeeds at the container.
-2. **Container Runtime Operation Commands:**
+### Pattern A — Standalone EC2 + On-Host Nginx/Caddy Reverse Proxy *(Simplest Provisional Baseline)*
+
+Recommended when deploying onto a single Ubuntu `22.04/24.04` EC2 instance (`c6i.large` CPU or `g4dn.xlarge` GPU):
+
+1. **Loopback Container Binding:** Keep `BIND_ADDRESS=127.0.0.1` and `PORT=9090` so port `9090` is unreachable outside the host even without relying on Security Group rules alone.
+2. **On-Host TLS Termination:** Install Nginx or Caddy on the EC2 host to terminate TLS `443` (Let's Encrypt or internal CA certificate) and proxy `/` → `http://127.0.0.1:9090`:
+   - Set `proxy_read_timeout 120s;` (matching Gunicorn `--timeout 120`).
+   - Forward the `Authorization` header unchanged so HTTP Basic Auth validation reaches `_wsgi.py`.
+3. **True Readiness Verification:** Docker's internal `HEALTHCHECK` (`python -m backend.healthcheck`) connects locally with `ML_SERVER_BASIC_AUTH_*` and confirms `/health` returns HTTP `200` with `"ready": true`. External uptime checks should run authenticated probes (e.g., `smoke_test.py --health-only` or authenticated synthetic monitor), not unauthenticated requests.
+4. **Day-2 Container Operations:**
    ```bash
-   # View sanitized logs (never echoes query signatures or auth headers):
+   # View sanitized logs (CPU or GPU container name):
    docker logs --tail 100 -f label-studio-yolov7-backend
+   # docker logs --tail 100 -f label-studio-yolov7-backend-gpu
 
-   # Reload updated config or restart:
+   # Reload updated configs/model.yaml or swap weights:
    docker compose up -d --force-recreate yolov7-backend
 
    # Clean stop:
    docker compose stop yolov7-backend
    ```
-3. **Model Replacement & Rollback:** Follow [`docs/MODEL_REPLACEMENT.md`](./MODEL_REPLACEMENT.md) (`./models/` copy → update `configs/model.yaml` → bump `model.version` → restart → verify `/health` and internal predictions).
+
+### Pattern B — AWS Application Load Balancer (ALB) Fronting Private EC2/ECS Targets
+
+If terminating HTTPS (`443`) on an AWS ALB (ACM certificate) instead of an on-host proxy:
+
+1. **Reachable Private Target Required:** An external AWS ALB **cannot** reach a container bound only to `127.0.0.1` loopback on an EC2 instance. You must either:
+   - Configure the backend (or an on-host Nginx sidecar on EC2) to listen on the instance's **private VPC IP** (`BIND_ADDRESS=<ec2-private-ip>`, or ECS `awsvpc` task ENI IP), **and**
+   - Restrict the EC2/task Security Group so inbound traffic on port `9090` (or sidecar proxy port) is accepted **only from the ALB Security Group ID** (never `0.0.0.0/0`).
+2. **Health Checks vs. Basic Auth (`REQUIRE_BASIC_AUTH=true`):**
+   - Keep `/predict`, `/setup`, and `/health` protected by HTTP Basic Auth.
+   - Standard AWS ALB Target Group HTTP health checks do **not** send custom Basic Auth headers and therefore receive `HTTP 401` if pointed directly at `/health`.
+   - **Never treat `HTTP 401` as evidence of model readiness** (`401` only proves HTTP auth rejected the request—even if weights failed or readiness is degraded) and **never weaken authentication on prediction endpoints**. Either pair the ALB with an on-host EC2 reverse proxy forwarding authenticated checks cleanly / container-level `HEALTHCHECK` + authenticated synthetic monitoring, or finalize the ALB health-check design once target infrastructure is approved.
+
+### Pattern C — Amazon ECS *(Pending Confirmation — Note GPU Fargate Constraint)*
+
+If deploying via Amazon ECS + private Amazon ECR:
+
+- **Launch Type Constraint (CPU vs. GPU):**
+  - **AWS Fargate supports CPU-only tasks (`yolov7-backend`) ONLY.** **AWS Fargate does NOT support the NVIDIA GPU execution / NVIDIA Container Toolkit configuration required by `yolov7-backend-gpu`.**
+  - **GPU deployments require ECS on EC2** using a GPU-optimized ECS AMI and GPU instance type (e.g., `g4dn.xlarge`).
+- **Task & Network Architecture:** Run tasks in private subnets (`awsvpc` mode, `PORT=9090`), inject `ML_SERVER_BASIC_AUTH_*` and `LABEL_STUDIO_API_KEY` through ECS `secrets` backed by **AWS Secrets Manager / SSM Parameter Store**, mount `./models` and `configs/model.yaml` read-only via EFS/EBS, run as `10001:10001` with read-only root filesystem (`/tmp` writable scratch), and rely on the image's built-in authenticated `HEALTHCHECK` (`python -m backend.healthcheck`) for ECS container health (`essential: true`).
 
 ---
 
 ## 5. Cross-Cloud Networking, Firewall & Security Checklist (Cloud Run ↔ AWS)
 
 1. **HTTPS Mandatory:** Label Studio (`Cloud Run`) must connect to the AWS backend strictly over HTTPS (`443`) using a valid TLS certificate matching the configured backend hostname. Do not serve unauthenticated or plain HTTP inference endpoints on public IPs.
-2. **Backend Authentication Mandatory:** Enable and keep `REQUIRE_BASIC_AUTH=true` in production (`docker-compose.yml` default), matching the Basic Auth credentials configured inside Label Studio **Settings → Model**.
+2. **Backend Authentication Mandatory:** Keep `REQUIRE_BASIC_AUTH=true` enabled in production (`docker-compose.yml` default), matching the Basic Auth credentials configured inside Label Studio **Settings → Model**.
 3. **Google Cloud Run Egress IP Behavior:**
    - **Important:** Google Cloud Run services do **not** have a fixed outbound IP address by default.
    - If your security policy requires locking the AWS Security Group / WAF inbound rule (`TCP 443`) to a static source IP instead of relying solely on HTTPS + strong Basic Auth + rate limiting, your Google Cloud team must route Cloud Run egress through a **Serverless VPC Access connector + Cloud NAT with a reserved static external IP** (or an approved VPN / interconnect).
-   - Keep host port `9090` closed in AWS Security Groups whenever TLS terminates at an ALB or host Nginx reverse proxy (`BIND_ADDRESS=127.0.0.1`).
-4. **Outbound Connectivity from AWS Backend Container:**
+   - Keep host port `9090` closed to public ingress whenever TLS terminates at an on-host proxy (`BIND_ADDRESS=127.0.0.1`) or private ALB target (`BIND_ADDRESS=<private-vpc-ip>`).
+4. **Outbound Connectivity & Exact S3 Origins:**
    - Outbound `TCP 443` (HTTPS) to your Label Studio Cloud Run domain (for PAT `/api/token/refresh/`, `/data/upload/...`, and `/tasks/{id}/presign/`).
-   - Outbound `TCP 443` (HTTPS) to your approved AWS S3 endpoints (`s3.<region>.amazonaws.com` / bucket virtual-hosted endpoints) or via VPC S3 Gateway Endpoint if routing S3 privately inside AWS.
-   - Direct DNS resolution from inside the container (`trust_env=False` ignores ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars; HTTPS origins must resolve to public IPs—or S3 VPC endpoint IPs if explicitly allowlisted—not `169.254.169.254` or unconfigured private CIDRs).
+   - Outbound `TCP 443` (HTTPS) to your approved AWS S3 bucket endpoint (prefer exact `https://<your-exact-bucket>.s3.<region>.amazonaws.com` in `IMAGE_ALLOWED_ORIGINS`, not broad `https://*.s3...` wildcards) or via an allowlisted VPC S3 Gateway Endpoint.
+   - Direct DNS resolution per hop (`_PinnedIPHTTPAdapter`, `trust_env=False` ignores ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars; HTTPS origins must resolve to public IPs—or explicitly allowlisted local/private endpoint hosts—and never metadata CIDRs like `169.254.169.254`).
 
 ---
 

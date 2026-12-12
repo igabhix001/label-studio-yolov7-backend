@@ -11,22 +11,39 @@ Replacing the public YOLOv7 checkpoint with your custom-trained YOLOv7 model req
 ## Step-by-Step Checkpoint Replacement Workflow
 
 ### 1. Prepare a Trusted Compatible Checkpoint
-Verify your trained checkpoint (for example, `best.pt`) comes from your internal YOLOv7 training job and check its embedded class metadata (`model.names`) in a trusted environment if unsure:
+Verify your trained checkpoint (for example, `best.pt`) comes from your internal YOLOv7 training job. First place `best.pt` in `./models/` (see Step 2 permissions), then inspect its embedded class metadata (`model.names`) using the existing backend container (no host PyTorch installation required, and `/opt/yolov7` provides the pickled YOLOv7 class definitions cleanly):
 
 ```bash
-python3 -c "import torch; ckpt = torch.load('models/best.pt', map_location='cpu', weights_only=False); print(ckpt['model'].names)"
+# Using the CPU image (or swap tag to :cu118 for GPU image):
+docker run --rm --read-only --tmpfs /tmp:size=64M,mode=1777 \
+  -v "$(pwd)/models:/models:ro" \
+  -e PYTHONPATH=/opt/yolov7 \
+  label-studio-yolov7-backend:cpu \
+  python -c "import torch; ckpt = torch.load('/models/best.pt', map_location='cpu', weights_only=False); m = ckpt.get('ema') or ckpt['model']; print(list(m.names.values()) if isinstance(m.names, dict) else list(m.names))"
 ```
 
 *(Note the exact spelling and casing of every class name, e.g., `['obstacle']` vs `['Obstacle']`.)*
 
-### 2. Place the Checkpoint in `./models/`
-Copy or mount the checkpoint into the host `./models/` directory (mounted read-only at `/models:ro` inside Docker):
+### 2. Place the Checkpoint in `./models/` & Set Least-Privilege Linux Permissions
+Copy the checkpoint into host `./models/` (mounted read-only at `/models:ro` inside Docker) while keeping your prior known-good weights (`yolov7.pt` or `best-prev.pt`) available for instant rollback:
 
 ```bash
 cp /path/to/best.pt ./models/best.pt
 ```
 
-Keep the previous checkpoint file (for example, `models/yolov7.pt` or `models/best-prev.pt`) in place so rollback remains instantaneous.
+Because containers execute as non-root `appuser` (`UID 10001 / GID 10001`), set Linux permissions appropriately:
+
+- **Private proprietary checkpoints (recommended least-privilege strategy on Linux):** Never run the backend container as `root` and never grant world-read (`chmod 644` / `chmod 777`) on shared hosts. Assign group `10001` read-only access while denying `other`:
+
+  ```bash
+  sudo chgrp 10001 models models/best.pt
+  sudo chmod 0750 models
+  sudo chmod 0640 models/best.pt
+  ```
+
+  *(On single-purpose dedicated hosts you may alternatively assign `sudo chown 10001:10001 models/best.pt && sudo chmod 0400 models/best.pt`.)*
+
+- **Public reference weights:** `scripts/download_public_weights.py` sets `0o644` atomically after SHA-256 verification so public checkpoints (`yolov7.pt`, `yolov7-tiny.pt`) are readable by UID/GID `10001` cleanly.
 
 ### 3. Update `configs/model.yaml` (`model.weights`, `model.version`, `label_mapping`)
 Update your active mounted YAML file:
@@ -57,9 +74,9 @@ Checklist:
 - **`label_mapping`:** Case-sensitive `checkpoint_class_name: LabelStudioLabelName`. The left side must exist in `ckpt['model'].names`; the right side must exist in your Label Studio `<RectangleLabels>` configuration.
 - **Thresholds & Image Size:** Adjust `confidence_threshold`, `iou_threshold`, `max_detections`, or `image_size` (e.g., matching training resolution if trained at `640` or `1280` — multiple of `32`).
 
-### 4. Restart the Running Backend Service
+### 4. Recreate / Restart the Running Backend Service
 
-Using production Compose (`docker-compose.yml`):
+Ensure `.env` has `MODEL_CONFIG_FILE=./configs/model.yaml` (default in `.env.example`), then recreate or restart the active service:
 
 ```bash
 # CPU service:
@@ -69,19 +86,38 @@ docker compose up -d --force-recreate yolov7-backend
 docker compose --profile gpu up -d --force-recreate yolov7-backend-gpu
 ```
 
-*(Or `docker compose restart yolov7-backend` if the container env/mount path itself didn't change and only contents of the existing mounted `configs/model.yaml` changed — `--force-recreate` safely reloads env/config references in all cases.)*
+*(Wait ~20-30s for startup weight initialization.)*
 
-### 5. Verify Health & Loaded Metadata
+### 5. Verify Health, Metadata & Smoke Check
 
-Confirm the container reports `healthy` and `model_version`, `num_model_classes`, and `mapped_classes` match your replacement model:
+Confirm Docker health, `/health` metadata (`model_version`, `num_model_classes`, `mapped_classes`), and predictions match your replacement model without exposing secrets in CLI flags:
 
 ```bash
+# CPU container:
 docker inspect -f '{{.State.Health.Status}}' label-studio-yolov7-backend
-curl -fsS -u "${ML_SERVER_BASIC_AUTH_USER}:${ML_SERVER_BASIC_AUTH_PASS}" \
-  http://127.0.0.1:9090/health
+docker exec label-studio-yolov7-backend python -m backend.healthcheck
+
+# OR GPU container:
+docker inspect -f '{{.State.Health.Status}}' label-studio-yolov7-backend-gpu
+docker exec label-studio-yolov7-backend-gpu python -m backend.healthcheck
+
+# Inspect /health payload JSON cleanly via smoke_test.py (--env-file avoids passwords in ps/argv):
+python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --health-only
 ```
 
-Run a public or internal smoke check via `scripts/smoke_test.py` (passing your project's custom `--labels obstacle` if using a single-class obstacle model).
+Then run a prediction smoke test appropriate to the active model:
+
+- **Public COCO weights (`configs/model.yaml` mapping `Person`, `Vehicle`):**
+  ```bash
+  python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --min-detections 4
+  ```
+- **Custom single-class `obstacle` model (`obstacle: obstacle`):**
+  ```bash
+  # Check /health + XML validation + inference execution against bus.jpg (--min-detections 0 since custom classes may omit bus/person):
+  python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --labels obstacle --min-detections 0
+  # Validate real obstacle detections internally using an approved test image URL (--min-detections 1):
+  python3 scripts/smoke_test.py --env-file .env --url http://127.0.0.1:9090 --labels obstacle --image https://<approved-internal-test-image> --min-detections 1
+  ```
 
 ### 6. Retrieve Fresh Predictions in Label Studio
 

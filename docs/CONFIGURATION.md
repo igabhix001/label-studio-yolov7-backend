@@ -104,7 +104,7 @@ image_retrieval:
 | Variable | Required? | Default (Code / Compose) | Purpose & Notes |
 |---|---|---|---|
 | `MODEL_CONFIG_PATH` | Yes (at runtime) | `/app/config/model.yaml` (Docker) | Filesystem path to active YAML config |
-| `MODEL_CONFIG_FILE` | Compose only | `./configs/model.example.yaml` | Host path bind-mounted read-only to `/app/config/model.yaml` in `docker-compose*.yml` |
+| `MODEL_CONFIG_FILE` | Compose only | `./configs/model.yaml` | Host path bind-mounted read-only to `/app/config/model.yaml` in `docker-compose*.yml` (created from `configs/model.example.yaml`) |
 | `ALLOWED_MODEL_DIRS` | Recommended (`Docker: /models`) | `""` (empty = unrestricted in unit tests; `/models` in Docker) | `os.pathsep`-delimited allowed directories containing `model.weights` |
 | `YOLOV7_DIR` | No | `/opt/yolov7` (Docker) / `third_party/yolov7` (host) | Directory of pinned `WongKinYiu/yolov7` checkout |
 | `MODEL_DIR` | No | `/tmp/ls-ml-cache` (Docker) / `.` (SDK default) | Directory for upstream `label-studio-ml` internal `cache.db` (metadata only; images are decoded in RAM) |
@@ -113,7 +113,7 @@ image_retrieval:
 | `REQUIRE_BASIC_AUTH` | No | `true` (`docker-compose.yml`) / `false` (code default & `ls-dev`) | When `true`, refuses container startup with `ConfigError` unless both Basic Auth username and password are provided |
 | `LABEL_STUDIO_URL` | Required for LS uploads / `s3://` presign | `""` | Base URL of Label Studio server reachable **from the backend container** (e.g., `https://label-studio.example.com` or `http://label-studio:8080`). Automatically trusted as an image origin |
 | `LABEL_STUDIO_API_KEY` | Required for LS uploads / `s3://` presign | `""` (`LABEL_STUDIO_ACCESS_TOKEN` alias supported) | Supports **either** a Label Studio `1.23.0` Personal Access Token (JWT refresh token, exchanged automatically via `POST /api/token/refresh/` with cached short-lived Bearer token) **or** a Legacy API Token (if Legacy Tokens are enabled in Label Studio Organization Settings) |
-| `IMAGE_ALLOWED_ORIGINS` | Recommended | `""` | Comma-separated origins (`https://*.s3.amazonaws.com,https://*.s3.us-east-1.amazonaws.com`) appended to `image_retrieval.allowed_origins` |
+| `IMAGE_ALLOWED_ORIGINS` | Recommended | `""` | Comma-separated origins appended to `image_retrieval.allowed_origins`. Prefer exact bucket origins in production (`https://<bucket>.s3.<region>.amazonaws.com`) over broad `https://*.s3...` wildcards |
 | `BIND_ADDRESS` | Compose only | `127.0.0.1` (`docker-compose.yml`) | Host interface binding for published backend port; keep `127.0.0.1` behind a host TLS reverse proxy |
 | `PORT` | No | `9090` | HTTP listening port inside container (and default published host port) |
 | `WORKERS` | No | `1` | Gunicorn worker processes. Keep `1` on single-GPU or limited-VRAM hosts to prevent loading multiple copies of the model |
