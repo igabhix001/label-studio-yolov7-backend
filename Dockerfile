@@ -29,8 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install PyTorch first from the chosen CPU or CUDA wheel index so subsequent
-# pip requirements do not overwrite the index-specific PyTorch build.
+# Install PyTorch first from the chosen CPU or CUDA wheel index, then lock the
+# exact installed torch/torchvision versions via pip constraints so requirements.txt
+# never silently replaces overridden wheels.
 RUN pip install --upgrade pip \
     && pip install \
         "torch==${TORCH_VERSION}" \
@@ -38,7 +39,11 @@ RUN pip install --upgrade pip \
         --index-url "${TORCH_INDEX_URL}"
 
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN grep -vE '^(torch|torchvision)==.*' requirements.txt > /tmp/requirements-no-torch.txt \
+    && python -c "import torch, torchvision; print(f'torch=={torch.__version__}\ntorchvision=={torchvision.__version__}')" | tee /tmp/torch-constraints.txt \
+    && pip install -c /tmp/torch-constraints.txt -r /tmp/requirements-no-torch.txt \
+    && pip check \
+    && rm -f /tmp/requirements-no-torch.txt /tmp/torch-constraints.txt
 
 # Obtain pinned official WongKinYiu/yolov7 commit and apply minimal recorded patches
 # while preserving LICENSE.md inside /opt/yolov7.
@@ -61,6 +66,6 @@ USER 10001:10001
 EXPOSE 9090
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD python -c "import os, sys, urllib.request; port = os.environ.get('PORT', '9090'); resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5); sys.exit(0 if resp.status == 200 else 1)"
+    CMD ["python", "-m", "backend.healthcheck"]
 
 CMD ["sh", "-c", "exec gunicorn --bind :${PORT:-9090} --workers ${WORKERS:-1} --threads ${THREADS:-1} --timeout 120 _wsgi:app"]

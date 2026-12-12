@@ -14,19 +14,23 @@ import os
 import posixpath
 import re
 import socket
+import threading
+import time
+from contextlib import contextmanager
 from io import BytesIO
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 from urllib.parse import urljoin, urlparse
 
+import jwt
 import numpy as np
 import requests
 from label_studio_sdk._extensions.label_studio_tools.core.utils.io import (
     concat_urls,
     encode_presign_fileuri,
     is_cloud_storage_uri,
-    is_jwt_well_formed,
 )
 from PIL import Image
+from requests.adapters import HTTPAdapter
 
 from backend.config import ImageRetrievalConfig
 from backend.inference import InvalidImageError, load_image_bgr
@@ -34,19 +38,33 @@ from backend.inference import InvalidImageError, load_image_bgr
 logger = logging.getLogger(__name__)
 
 _QUERY_REDACT_RE = re.compile(r"([/?][^\s'\"<>?]+)\?[^\s'\"<>]+")
-_AUTH_REDACT_RE = re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer|token|basic)\s+[^\s,;'\"]+")
+_AUTH_REDACT_RE = re.compile(
+    r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?)(?:bearer|token|basic)\s+[^\s,;'\"]+"
+)
+_USERINFO_REDACT_RE = re.compile(r"(https?://)([^/@\s'\"<>:]+:[^/@\s'\"<>]+)@")
+_JSON_SECRET_RE = re.compile(
+    r"""(?i)(["']?(?:refresh|access|access_token|api_key|password|secret)["']?\s*[:=]\s*["'])[^"']+(["'])"""
+)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact presigned URL queries, credentials, tokens, and userinfo from log/error text."""
+    sanitized = _QUERY_REDACT_RE.sub(r"\1?<redacted>", text)
+    sanitized = _AUTH_REDACT_RE.sub(r"\1<redacted>", sanitized)
+    sanitized = _USERINFO_REDACT_RE.sub(r"\1<redacted>@", sanitized)
+    sanitized = _JSON_SECRET_RE.sub(r"\1<redacted>\2", sanitized)
+    return sanitized
 
 
 class SensitiveDataFilter(logging.Filter):
-    """Redact presigned query parameters and auth tokens from log records."""
+    """Redact presigned query parameters, auth headers, and secret tokens from log records."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             rendered = record.getMessage()
         except Exception:
             return True
-        sanitized = _QUERY_REDACT_RE.sub(r"\1?<redacted>", rendered)
-        sanitized = _AUTH_REDACT_RE.sub(r"\1<redacted>", sanitized)
+        sanitized = redact_sensitive_text(rendered)
         if sanitized != rendered:
             record.msg = sanitized
             record.args = ()
@@ -55,25 +73,34 @@ class SensitiveDataFilter(logging.Filter):
 
 def install_log_redaction(
     logger_names: Iterable[str] = (
+        "",
         "urllib3",
         "urllib3.connectionpool",
         "requests",
         "label_studio_ml",
         "label_studio_ml.api",
         "label_studio_sdk",
+        "werkzeug",
+        "gunicorn",
+        "gunicorn.error",
+        "gunicorn.access",
     )
 ) -> None:
-    """Attach SensitiveDataFilter idempotently to third-party HTTP/SDK loggers."""
+    """Attach SensitiveDataFilter idempotently to third-party HTTP/SDK/WSGI loggers."""
     for name in logger_names:
         target_logger = logging.getLogger(name)
         if not any(isinstance(f, SensitiveDataFilter) for f in target_logger.filters):
             target_logger.addFilter(SensitiveDataFilter())
+        for handler in target_logger.handlers:
+            if not any(isinstance(f, SensitiveDataFilter) for f in handler.filters):
+                handler.addFilter(SensitiveDataFilter())
 
 
 install_log_redaction()
 
 _MAX_REDIRECTS = 5
 _CHUNK_SIZE = 65_536
+_TOKEN_EXPIRY_SKEW_SECONDS = 30.0
 _BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
 _BLOCKED_METADATA_IPS = frozenset(
     {
@@ -81,6 +108,7 @@ _BLOCKED_METADATA_IPS = frozenset(
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
+_PRESIGN_PATH_RE = re.compile(r"^/(?:tasks|projects)/\d+/presign/?$")
 
 
 class ImageRetrievalError(RuntimeError):
@@ -141,7 +169,8 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, all
     return False
 
 
-def _validate_host_dns(hostname: str, port: int, *, allow_explicit_local: bool) -> None:
+def _resolve_and_validate_host(hostname: str, port: int, *, allow_explicit_local: bool) -> str:
+    """Resolve hostname once, reject disallowed IPs, and return a validated IP literal."""
     lowered = hostname.lower()
     if lowered in _BLOCKED_METADATA_HOSTS:
         raise ImageOriginError(f"Blocked cloud metadata host: '{hostname}'.")
@@ -154,7 +183,7 @@ def _validate_host_dns(hostname: str, port: int, *, allow_explicit_local: bool) 
     if literal_ip is not None:
         if _is_disallowed_ip(literal_ip, allow_non_public=allow_explicit_local):
             raise ImageOriginError(f"Blocked target IP address: '{hostname}'.")
-        return
+        return str(literal_ip)
 
     try:
         addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
@@ -164,13 +193,21 @@ def _validate_host_dns(hostname: str, port: int, *, allow_explicit_local: bool) 
     if not addr_infos:
         raise ImageRetrievalError(f"DNS returned no addresses for host '{hostname}'.")
 
-    for _, _, _, _, sockaddr in addr_infos:
+    validated_v4: list[str] = []
+    validated_other: list[str] = []
+    for family, _, _, _, sockaddr in addr_infos:
         ip_str = sockaddr[0].split("%", 1)[0]
         ip_obj = ipaddress.ip_address(ip_str)
         if _is_disallowed_ip(ip_obj, allow_non_public=allow_explicit_local):
             raise ImageOriginError(
                 f"Host '{hostname}' resolved to disallowed IP address '{ip_obj}'."
             )
+        if family == socket.AF_INET:
+            validated_v4.append(str(ip_obj))
+        else:
+            validated_other.append(str(ip_obj))
+
+    return (validated_v4 or validated_other)[0]
 
 
 def _host_is_explicitly_local_trusted(hostname: str, trusted_origins: Iterable[str]) -> bool:
@@ -189,6 +226,41 @@ def _host_is_explicitly_local_trusted(hostname: str, trusted_origins: Iterable[s
     return False
 
 
+def _extract_relative_ls_path(url: str, ls_base_path: str = "") -> str | None:
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    base = ls_base_path.rstrip("/")
+    if base and path.startswith(base + "/"):
+        path = path[len(base) :]
+    if ".." in path.split("/"):
+        return None
+    norm = posixpath.normpath(path)
+    if norm == ".":
+        return "/"
+    return norm
+
+
+class _PinnedIPHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter binding TCP sockets to pre-validated IPs to avoid DNS rebinding TOCTOU."""
+
+    def __init__(self, lookup_pinned_ip: Callable[[str | None, int | None], str | None]) -> None:
+        self._lookup_pinned_ip = lookup_pinned_ip
+        super().__init__()
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
+        orig_host = host_params.get("host")
+        port = host_params.get("port")
+        pinned_ip = self._lookup_pinned_ip(orig_host, port)
+        if pinned_ip:
+            host_params["host"] = pinned_ip
+            if host_params.get("scheme") == "https" and orig_host:
+                # Preserve TLS SNI and certificate SAN hostname verification against original host.
+                pool_kwargs["server_hostname"] = orig_host
+                pool_kwargs["assert_hostname"] = orig_host
+        return host_params, pool_kwargs
+
+
 class SecureImageLoader:
     """Stateless, SSRF-hardened, in-memory image loader for Label Studio tasks."""
 
@@ -199,7 +271,7 @@ class SecureImageLoader:
         label_studio_url: str | None = None,
         label_studio_api_key: str | None = None,
         session: requests.Session | None = None,
-        dns_validator: Callable[[str, int, bool], None] | None = None,
+        dns_validator: Callable[[str, int, bool], str | None] | None = None,
     ) -> None:
         self.config = config
         self.label_studio_url = self._normalize_ls_url(
@@ -210,8 +282,22 @@ class SecureImageLoader:
             if label_studio_api_key is not None
             else (os.environ.get("LABEL_STUDIO_API_KEY") or os.environ.get("LABEL_STUDIO_ACCESS_TOKEN"))
         )
-        self._session = session or requests.Session()
+        self._dns_pin_local = threading.local()
         self._dns_validator = dns_validator
+        if session is None:
+            sess = requests.Session()
+            # Ignore HTTP(S)_PROXY env vars so proxy settings cannot bypass origin/IP validation.
+            sess.trust_env = False
+            adapter = _PinnedIPHTTPAdapter(self._lookup_pinned_ip)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._session = sess
+        else:
+            self._session = session
+
+        self._token_lock = threading.Lock()
+        self._cached_access_token: str | None = None
+        self._cached_access_exp: float | None = None
 
         origins = list(config.allowed_origins)
         if self.label_studio_url:
@@ -221,6 +307,28 @@ class SecureImageLoader:
             if ls_origin not in origins:
                 origins.append(ls_origin)
         self.trusted_origins = tuple(origins)
+
+    def _lookup_pinned_ip(self, host: str | None, port: int | None) -> str | None:
+        if not host or port is None:
+            return None
+        pins: dict[tuple[str, int], str] | None = getattr(self._dns_pin_local, "pins", None)
+        if not pins:
+            return None
+        return pins.get((host.lower(), int(port)))
+
+    @contextmanager
+    def _pinned_host_context(self, hostname: str, port: int, pinned_ip: str | None) -> Iterator[None]:
+        if not pinned_ip:
+            yield
+            return
+        pins: dict[tuple[str, int], str] = getattr(self._dns_pin_local, "pins", {})
+        updated = dict(pins)
+        updated[(hostname.lower(), int(port))] = pinned_ip
+        self._dns_pin_local.pins = updated
+        try:
+            yield
+        finally:
+            self._dns_pin_local.pins = pins
 
     @staticmethod
     def _normalize_ls_url(raw: str | None) -> str | None:
@@ -234,18 +342,144 @@ class SecureImageLoader:
             )
         return cleaned
 
-    def _build_ls_auth_headers(self, target_url: str) -> dict[str, str]:
+    def _is_authorized_ls_media_url(self, target_url: str) -> bool:
+        """True only for explicitly approved Label Studio media/presign endpoints on its origin."""
+        if not self.label_studio_url:
+            return False
+        if _origin_of(target_url) != _origin_of(self.label_studio_url):
+            return False
+        ls_base_path = urlparse(self.label_studio_url).path or ""
+        norm_path = _extract_relative_ls_path(target_url, ls_base_path)
+        if norm_path is None:
+            return False
+        if norm_path.startswith(("/data/upload/", "/data/local-files", "/storage-data/uploaded")):
+            return True
+        if _PRESIGN_PATH_RE.match(norm_path):
+            return True
+        return False
+
+    @staticmethod
+    def _decode_jwt_claims(token: str) -> dict | None:
+        try:
+            claims = jwt.decode(token, options={"verify_signature": False})
+        except jwt.InvalidTokenError:
+            return None
+        return claims if isinstance(claims, dict) else None
+
+    def _refresh_access_token(self, refresh_token: str) -> tuple[str, float]:
+        """Exchange a Label Studio Personal Access Token (refresh JWT) for a short-lived access JWT."""
+        if not self.label_studio_url:
+            raise ImageRetrievalError(
+                "LABEL_STUDIO_URL must be configured to exchange Personal Access Tokens."
+            )
+        refresh_url = concat_urls(self.label_studio_url, "/api/token/refresh/")
+        pinned_ip = self._validate_http_target(refresh_url)
+        parsed = urlparse(refresh_url)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        safe_refresh_url = sanitize_url(refresh_url)
+        timeout = (min(10.0, self.config.timeout_seconds), self.config.timeout_seconds)
+
+        headers = {
+            "User-Agent": "label-studio-yolov7-backend/1.0",
+            "Content-Type": "application/json",
+            "Host": parsed.netloc,
+        }
+        try:
+            with self._pinned_host_context(parsed.hostname or "", port, pinned_ip):
+                resp = self._session.post(
+                    refresh_url,
+                    json={"refresh": refresh_token},
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+        except requests.exceptions.Timeout as exc:
+            raise ImageTimeoutError(
+                f"Label Studio token refresh timed out at '{safe_refresh_url}'."
+            ) from exc
+        except requests.exceptions.RequestException as exc:
+            raise ImageRetrievalError(
+                f"Network error exchanging Label Studio token at '{safe_refresh_url}': {exc.__class__.__name__}"
+            ) from exc
+
+        try:
+            if resp.status_code != 200:
+                raise ImageRetrievalError(
+                    f"Label Studio token refresh failed with HTTP {resp.status_code} at '{safe_refresh_url}'. "
+                    "Verify LABEL_STUDIO_API_KEY is a valid Personal Access Token or Legacy Token."
+                )
+            data = resp.json()
+        except ImageRetrievalError:
+            raise
+        except Exception as exc:
+            raise ImageRetrievalError(
+                f"Invalid JSON returned from Label Studio token refresh endpoint '{safe_refresh_url}'."
+            ) from exc
+        finally:
+            resp.close()
+
+        access = data.get("access") if isinstance(data, dict) else None
+        if not isinstance(access, str) or not access.strip():
+            raise ImageRetrievalError(
+                f"Token refresh response from '{safe_refresh_url}' did not contain an access token."
+            )
+        access = access.strip()
+        claims = self._decode_jwt_claims(access)
+        exp_val = claims.get("exp") if claims else None
+        exp_ts = float(exp_val) if isinstance(exp_val, (int, float)) else (time.time() + 240.0)
+        return access, exp_ts
+
+    def _resolve_ls_auth_header(self, *, force_refresh: bool = False) -> tuple[str, bool]:
+        """Return ``(authorization_header_value, used_refreshed_pat)`` for Label Studio media calls."""
+        raw = (self.label_studio_api_key or "").strip()
+        if not raw:
+            raise ImageRetrievalError("LABEL_STUDIO_API_KEY is empty.")
+
+        claims = self._decode_jwt_claims(raw)
+        if claims is None:
+            return f"Token {raw}", False
+
+        exp_val = claims.get("exp")
+        if isinstance(exp_val, (int, float)) and float(exp_val) <= time.time():
+            raise ImageRetrievalError(
+                "Configured Label Studio JWT token has expired; supply a valid Personal Access Token or Legacy Token."
+            )
+
+        token_type = claims.get("token_type")
+        if token_type != "refresh":
+            return f"Bearer {raw}", False
+
+        with self._token_lock:
+            now = time.time()
+            if (
+                force_refresh
+                or self._cached_access_token is None
+                or self._cached_access_exp is None
+                or now >= (self._cached_access_exp - _TOKEN_EXPIRY_SKEW_SECONDS)
+            ):
+                access, exp_ts = self._refresh_access_token(raw)
+                self._cached_access_token = access
+                self._cached_access_exp = exp_ts
+            return f"Bearer {self._cached_access_token}", True
+
+    def _invalidate_cached_access_token(self) -> None:
+        with self._token_lock:
+            self._cached_access_token = None
+            self._cached_access_exp = None
+
+    def _build_ls_auth_headers(
+        self, target_url: str, *, force_refresh: bool = False
+    ) -> tuple[dict[str, str], bool]:
         headers = {"User-Agent": "label-studio-yolov7-backend/1.0"}
         if not self.label_studio_url or not self.label_studio_api_key:
-            return headers
-        if _origin_of(target_url) == _origin_of(self.label_studio_url):
-            token = self.label_studio_api_key.strip()
-            if token:
-                scheme = "Bearer" if is_jwt_well_formed(token) else "Token"
-                headers["Authorization"] = f"{scheme} {token}"
-        return headers
+            return headers, False
+        if self._is_authorized_ls_media_url(target_url):
+            auth_value, used_pat_refresh = self._resolve_ls_auth_header(force_refresh=force_refresh)
+            headers["Authorization"] = auth_value
+            return headers, used_pat_refresh
+        return headers, False
 
-    def _validate_http_target(self, target_url: str) -> None:
+    def _validate_http_target(self, target_url: str) -> str | None:
         parsed = urlparse(target_url)
         scheme = parsed.scheme.lower()
         if scheme not in {"http", "https"} or not parsed.hostname:
@@ -269,9 +503,8 @@ class SecureImageLoader:
         port = parsed.port or (443 if scheme == "https" else 80)
         allow_local = _host_is_explicitly_local_trusted(parsed.hostname, self.trusted_origins)
         if self._dns_validator is not None:
-            self._dns_validator(parsed.hostname, port, allow_local)
-        else:
-            _validate_host_dns(parsed.hostname, port, allow_explicit_local=allow_local)
+            return self._dns_validator(parsed.hostname, port, allow_local)
+        return _resolve_and_validate_host(parsed.hostname, port, allow_explicit_local=allow_local)
 
     def resolve_reference(self, reference: str, *, task_id: int | str | None = None) -> tuple[str, bool]:
         """Resolve a Label Studio task image reference to a validated HTTP(S) URL.
@@ -337,6 +570,15 @@ class SecureImageLoader:
         if not lower.startswith(("http://", "https://")):
             raise ImageOriginError("Unsupported image reference format.")
 
+        # Absolute URLs pointing to approved Label Studio media/presign endpoints require LS auth;
+        # arbitrary same-origin API paths never receive LS credentials.
+        if self.label_studio_url and self._is_authorized_ls_media_url(ref):
+            if not self.label_studio_api_key:
+                raise ImageRetrievalError(
+                    "LABEL_STUDIO_API_KEY must be configured to retrieve authenticated Label Studio media URLs."
+                )
+            return ref, True
+
         return ref, False
 
     def fetch_image_bytes(self, reference: str, *, task_id: int | str | None = None) -> bytes:
@@ -345,29 +587,48 @@ class SecureImageLoader:
         timeout = (min(10.0, self.config.timeout_seconds), self.config.timeout_seconds)
 
         for hop in range(_MAX_REDIRECTS + 1):
-            self._validate_http_target(current_url)
-            headers = self._build_ls_auth_headers(current_url) if requires_ls_auth else {
-                "User-Agent": "label-studio-yolov7-backend/1.0"
-            }
+            pinned_ip = self._validate_http_target(current_url)
+            parsed = urlparse(current_url)
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
             safe_target = sanitize_url(current_url)
             logger.debug("Fetching image from %s (hop=%d)", safe_target, hop)
 
-            try:
-                response = self._session.get(
-                    current_url,
-                    headers=headers,
-                    timeout=timeout,
-                    stream=True,
-                    allow_redirects=False,
-                )
-            except requests.exceptions.Timeout as exc:
-                raise ImageTimeoutError(
-                    f"Image retrieval timed out after {self.config.timeout_seconds}s for '{safe_target}'."
-                ) from exc
-            except requests.exceptions.RequestException as exc:
-                raise ImageRetrievalError(
-                    f"Network error retrieving image from '{safe_target}': {exc.__class__.__name__}"
-                ) from exc
+            refreshed_retry = False
+            while True:
+                if requires_ls_auth and self._is_authorized_ls_media_url(current_url):
+                    headers, used_pat_refresh = self._build_ls_auth_headers(
+                        current_url, force_refresh=refreshed_retry
+                    )
+                else:
+                    headers = {"User-Agent": "label-studio-yolov7-backend/1.0"}
+                    used_pat_refresh = False
+
+                headers["Host"] = parsed.netloc
+
+                try:
+                    with self._pinned_host_context(parsed.hostname or "", port, pinned_ip):
+                        response = self._session.get(
+                            current_url,
+                            headers=headers,
+                            timeout=timeout,
+                            stream=True,
+                            allow_redirects=False,
+                        )
+                except requests.exceptions.Timeout as exc:
+                    raise ImageTimeoutError(
+                        f"Image retrieval timed out after {self.config.timeout_seconds}s for '{safe_target}'."
+                    ) from exc
+                except requests.exceptions.RequestException as exc:
+                    raise ImageRetrievalError(
+                        f"Network error retrieving image from '{safe_target}': {exc.__class__.__name__}"
+                    ) from exc
+
+                if response.status_code == 401 and used_pat_refresh and not refreshed_retry:
+                    response.close()
+                    self._invalidate_cached_access_token()
+                    refreshed_retry = True
+                    continue
+                break
 
             if 300 <= response.status_code < 400:
                 location = response.headers.get("Location")
@@ -377,12 +638,8 @@ class SecureImageLoader:
                         f"Redirect response ({response.status_code}) missing Location header from '{safe_target}'."
                     )
                 next_url = urljoin(current_url, location)
-                # Never forward Label Studio credentials across origin boundaries on redirect.
-                if not (
-                    self.label_studio_url
-                    and _origin_of(next_url) == _origin_of(self.label_studio_url)
-                ):
-                    requires_ls_auth = False
+                # Never forward Label Studio credentials across origin boundaries or to non-media paths.
+                requires_ls_auth = bool(requires_ls_auth and self._is_authorized_ls_media_url(next_url))
                 current_url = next_url
                 continue
 
@@ -406,7 +663,7 @@ class SecureImageLoader:
 
                 content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if content_type == "application/json":
-                    # Some presign flows return JSON {"presigned_url": "..."} instead of 302.
+                    # Some presign flows return JSON {"presigned_url": "..."} instead of 302/303.
                     json_buf = BytesIO()
                     json_bytes = 0
                     for chunk in response.iter_content(chunk_size=8192):

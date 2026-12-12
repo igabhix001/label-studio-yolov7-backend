@@ -273,3 +273,207 @@ def test_logs_never_contain_presigned_signature_or_auth_header(
     finally:
         server.shutdown()
         server.server_close()
+
+
+class _TokenAndMediaHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        server = self.server  # type: ignore[attr-defined]
+        path = self.path.split("?", 1)[0]
+        server.requests_log.append(
+            {
+                "method": "GET",
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "host": self.headers.get("Host"),
+            }
+        )
+        if path in {"/data/upload/1/img.png", "/storage-data/uploaded/"}:
+            auth = self.headers.get("Authorization")
+            valid_tokens = server.valid_get_auths  # type: ignore[attr-defined]
+            if auth not in valid_tokens:
+                self.send_response(401)
+                self.end_headers()
+                return
+            payload = server.png_bytes  # type: ignore[attr-defined]
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/api/users/":
+            payload = server.png_bytes  # type: ignore[attr-defined]
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/data/upload/1/redirect-api.png":
+            self.send_response(302)
+            self.send_header("Location", "/api/users/")
+            self.end_headers()
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        server = self.server  # type: ignore[attr-defined]
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8") if length else "{}"
+        server.requests_log.append({"method": "POST", "path": self.path, "body": body})
+        if self.path.rstrip("/") == "/api/token/refresh":
+            import json as _json
+            import jwt as _jwt
+
+            parsed = _json.loads(body)
+            if parsed.get("refresh") == server.expected_refresh_token:  # type: ignore[attr-defined]
+                server.refresh_calls += 1  # type: ignore[attr-defined]
+                access_tok = _jwt.encode(
+                    {
+                        "token_type": "access",
+                        "exp": int(time.time()) + 300,
+                        "jti": f"acc-{server.refresh_calls}",
+                    },
+                    "test-signing-key-at-least-32-bytes",
+                    algorithm="HS256",
+                )
+                server.valid_get_auths.clear()
+                server.valid_get_auths.add(f"Bearer {access_tok}")
+                resp = _json.dumps({"access": access_tok}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(401)
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, format: str, *args) -> None:  # pragma: no cover
+        return
+
+
+def test_pat_refresh_exchange_absolute_media_urls_and_no_same_origin_api_auth(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import jwt as _jwt
+
+    refresh_jwt = _jwt.encode(
+        {"token_type": "refresh", "exp": int(time.time()) + 3600},
+        "test-signing-key-at-least-32-bytes",
+        algorithm="HS256",
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TokenAndMediaHandler)
+    server.png_bytes = _make_png_bytes(40, 30)  # type: ignore[attr-defined]
+    server.expected_refresh_token = refresh_jwt  # type: ignore[attr-defined]
+    server.valid_get_auths = set()  # type: ignore[attr-defined]
+    server.refresh_calls = 0  # type: ignore[attr-defined]
+    server.requests_log = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        cfg = ImageRetrievalConfig(
+            timeout_seconds=5.0,
+            max_image_bytes=1_000_000,
+            max_image_pixels=10_000_000,
+            allowed_origins=(),
+        )
+        loader = SecureImageLoader(
+            cfg,
+            label_studio_url=base,
+            label_studio_api_key=refresh_jwt,
+        )
+
+        # 1. Relative /data/upload triggers /api/token/refresh/ and sends Bearer access JWT
+        with caplog.at_level(logging.DEBUG):
+            img1 = loader.load_image_bgr("/data/upload/1/img.png")
+        assert img1.shape == (30, 40, 3)
+        assert server.refresh_calls == 1
+
+        # 2. Absolute URL to authorized Label Studio media endpoint reuses cached access JWT
+        img2 = loader.load_image_bgr(f"{base}/data/upload/1/img.png")
+        assert img2.shape == (30, 40, 3)
+        assert server.refresh_calls == 1
+
+        # 3. Simulate server-side token invalidation -> 401 triggers one automatic refresh retry
+        server.valid_get_auths.clear()
+        loader._cached_access_token = "expired.or.revoked"  # noqa: SLF001
+        loader._cached_access_exp = time.time() + 120
+        img3 = loader.load_image_bgr(f"{base}/storage-data/uploaded/?filepath=upload/1/img.png")
+        assert img3.shape == (30, 40, 3)
+        assert server.refresh_calls == 2
+
+        # 4. Arbitrary same-origin non-media path MUST NOT receive LS Authorization header
+        loader.load_image_bgr(f"{base}/api/users/")
+        assert server.requests_log[-1]["path"] == "/api/users/"
+        assert server.requests_log[-1]["authorization"] is None
+
+        # 5. Redirect from media path to non-media same-origin path strips LS auth
+        loader.load_image_bgr("/data/upload/1/redirect-api.png")
+        assert server.requests_log[-1]["path"] == "/api/users/"
+        assert server.requests_log[-1]["authorization"] is None
+
+        # 6. Neither refresh token nor access token leaked into logs
+        combined = "\n".join(r.getMessage() for r in caplog.records)
+        assert refresh_jwt not in combined
+
+        # 7. Expired JWT fails clearly
+        expired_jwt = _jwt.encode(
+            {"token_type": "refresh", "exp": int(time.time()) - 10},
+            "test-signing-key-at-least-32-bytes",
+            algorithm="HS256",
+        )
+        expired_loader = SecureImageLoader(cfg, label_studio_url=base, label_studio_api_key=expired_jwt)
+        with pytest.raises(ImageRetrievalError, match="expired"):
+            expired_loader.load_image_bgr("/data/upload/1/img.png")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_pinned_ip_prevents_dns_rebinding_toctou_and_ignores_env_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    png = _make_png_bytes(24, 24)
+    server = _start_server({"/img.png": ("bytes", png, "image/png")})
+    try:
+        origin = f"http://label-studio:{server.server_port}"
+        cfg = ImageRetrievalConfig(
+            timeout_seconds=5.0,
+            max_image_bytes=1_000_000,
+            max_image_pixels=10_000_000,
+            allowed_origins=(origin,),
+        )
+        # Ensure ambient broken HTTP_PROXY is ignored when trust_env=False
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+        loader = SecureImageLoader(cfg)
+        dns_lookups: list[str] = []
+
+        def _flipping_dns(host, port, family=0, type=0, proto=0, flags=0):
+            dns_lookups.append(host)
+            if host == "label-studio":
+                if len(dns_lookups) == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+                # Simulate DNS rebinding returning metadata IP if queried a second time
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _flipping_dns)
+
+        img = loader.load_image_bgr(f"http://label-studio:{server.server_port}/img.png")
+        assert img.shape == (24, 24, 3)
+        # getaddrinfo was invoked only once for 'label-studio'; urllib3 connected directly to pinned 127.0.0.1
+        assert dns_lookups.count("label-studio") == 1
+    finally:
+        server.shutdown()
+        server.server_close()

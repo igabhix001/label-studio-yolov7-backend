@@ -5,6 +5,8 @@ services:
       dockerfile: Dockerfile
       args:
         TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        TORCH_VERSION: ${TORCH_VERSION:-2.7.1}
+        TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.22.1}
     image: label-studio-yolov7-backend:cpu
     container_name: label-studio-yolov7-backend
     ports:
@@ -41,6 +43,8 @@ services:
       dockerfile: Dockerfile
       args:
         TORCH_INDEX_URL: https://download.pytorch.org/whl/cu118
+        TORCH_VERSION: ${TORCH_VERSION:-2.7.1}
+        TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.22.1}
     image: label-studio-yolov7-backend:cu118
     container_name: label-studio-yolov7-backend-gpu
     ports:

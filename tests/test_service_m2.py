@@ -432,4 +432,85 @@ def test_invalid_target_label_xml_and_basic_auth(
         },
     )
     assert bad_res.status_code == 500
-    assert "LabelMappingError" in bad_res.get_json()["detail"]
+    bad_json = bad_res.get_json()
+    assert "LabelMappingError" in bad_json["detail"]
+    # A5: error payload must not expose raw stack traces
+    assert "traceback" not in bad_json
+    assert "traceback" not in (bad_json.get("result") or {})
+
+
+def test_healthcheck_and_sanitized_errors(
+    tmp_path: Path,
+    public_image_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+    from werkzeug.serving import make_server
+    from backend.healthcheck import run_healthcheck
+
+    _, w_tiny, _ = _require_assets()
+    monkeypatch.setenv("MODEL_DIR", str(tmp_path / "ls_cache"))
+    cfg_path = _write_config(
+        tmp_path / "model.yaml",
+        weights=w_tiny,
+        version="yolov7-tiny-hc",
+        origin=public_image_server,
+    )
+
+    # Partial Basic Auth configuration must fail loudly
+    monkeypatch.setenv("ML_SERVER_BASIC_AUTH_USER", "onlyuser")
+    monkeypatch.delenv("ML_SERVER_BASIC_AUTH_PASS", raising=False)
+    monkeypatch.delenv("BASIC_AUTH_USER", raising=False)
+    monkeypatch.delenv("BASIC_AUTH_PASS", raising=False)
+    reset_runtime_for_tests()
+    with pytest.raises(ConfigError, match="must be set together"):
+        create_app(initialize_model=False, config_path=cfg_path)
+
+    # Authenticated server + backend.healthcheck
+    monkeypatch.setenv("ML_SERVER_BASIC_AUTH_USER", "hcuser")
+    monkeypatch.setenv("ML_SERVER_BASIC_AUTH_PASS", "hcsecret")
+    reset_runtime_for_tests()
+    app = create_app(initialize_model=True, config_path=cfg_path)
+
+    # Verify presigned query secrets & tracebacks do not appear in HTTP 500 JSON responses
+    import base64
+
+    auth_hdr = {"Authorization": "Basic " + base64.b64encode(b"hcuser:hcsecret").decode("ascii")}
+    err_res = app.test_client().post(
+        "/predict",
+        headers=auth_hdr,
+        json={
+            "project": "4.1",
+            "label_config": LABEL_CONFIG,
+            "tasks": [
+                {
+                    "id": 7,
+                    "data": {
+                        "image": f"{public_image_server}/missing.jpg?X-Amz-Signature=topsecretsig123"
+                    },
+                }
+            ],
+        },
+    )
+    assert err_res.status_code == 500
+    err_json = err_res.get_json()
+    assert "traceback" not in err_json
+    assert "topsecretsig123" not in str(err_json)
+
+    server = make_server("127.0.0.1", 0, app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("PORT", str(server.server_port))
+        assert run_healthcheck(timeout=3.0) == 0
+
+        monkeypatch.setenv("ML_SERVER_BASIC_AUTH_PASS", "wrong")
+        assert run_healthcheck(timeout=3.0) == 1
+
+        # Uninitialized readiness 503 fails healthcheck even with valid creds
+        monkeypatch.setenv("ML_SERVER_BASIC_AUTH_PASS", "hcsecret")
+        reset_runtime_for_tests()
+        assert run_healthcheck(timeout=3.0) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
