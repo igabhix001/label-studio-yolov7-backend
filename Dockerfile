@@ -33,26 +33,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # exact installed torch/torchvision versions via pip constraints so requirements.txt
 # never silently replaces overridden wheels.
 RUN pip install --upgrade pip \
-    && pip install \
+    && pip install --resume-retries 5 --timeout 60 \
         "torch==${TORCH_VERSION}" \
         "torchvision==${TORCHVISION_VERSION}" \
         --index-url "${TORCH_INDEX_URL}"
 
+COPY patches/ ./patches/
+COPY scripts/setup_yolov7.py scripts/setup_label_studio_ml.py ./scripts/
 COPY requirements.txt .
 RUN grep -vE '^(torch|torchvision)==.*' requirements.txt > /tmp/requirements-no-torch.txt \
     && python -c "import torch, torchvision; print(f'torch=={torch.__version__}\ntorchvision=={torchvision.__version__}')" | tee /tmp/torch-constraints.txt \
     && pip install -c /tmp/torch-constraints.txt -r /tmp/requirements-no-torch.txt \
+    && python scripts/setup_label_studio_ml.py --constraints /tmp/torch-constraints.txt \
     && pip check \
     && rm -f /tmp/requirements-no-torch.txt /tmp/torch-constraints.txt
 
 # Obtain pinned official WongKinYiu/yolov7 commit and apply minimal recorded patches
 # while preserving LICENSE.md inside /opt/yolov7.
-COPY patches/ ./patches/
-COPY scripts/setup_yolov7.py ./scripts/setup_yolov7.py
 RUN python scripts/setup_yolov7.py --target /opt/yolov7 --prune-for-inference
 
-# Copy runtime application modules only (no models, secrets, tests, or docs).
+# Copy runtime application modules, notices, and verbatim upstream license texts.
 COPY backend/ ./backend/
+COPY licenses/ ./licenses/
 COPY model.py _wsgi.py THIRD_PARTY_NOTICES.md ./
 COPY configs/model.example.yaml ./configs/model.example.yaml
 

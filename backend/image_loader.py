@@ -142,11 +142,18 @@ def sanitize_url(url: str) -> str:
         return "<invalid-url>"
 
 
+def _normalize_port(port: int | None, scheme: str | None) -> int:
+    """Resolve explicit or scheme-default TCP port (80 for HTTP, 443 for HTTPS)."""
+    if port is not None:
+        return int(port)
+    return 443 if (scheme or "").lower() == "https" else 80
+
+
 def _origin_of(url: str) -> tuple[str, str, int]:
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
-    port = parsed.port or (443 if scheme == "https" else 80)
+    port = _normalize_port(parsed.port, scheme)
     return scheme, host, port
 
 
@@ -243,21 +250,35 @@ def _extract_relative_ls_path(url: str, ls_base_path: str = "") -> str | None:
 class _PinnedIPHTTPAdapter(HTTPAdapter):
     """HTTPAdapter binding TCP sockets to pre-validated IPs to avoid DNS rebinding TOCTOU."""
 
-    def __init__(self, lookup_pinned_ip: Callable[[str | None, int | None], str | None]) -> None:
+    def __init__(
+        self,
+        lookup_pinned_ip: Callable[[str | None, int | None, str | None], str | None],
+        require_pin_fn: Callable[[], bool] | None = None,
+    ) -> None:
         self._lookup_pinned_ip = lookup_pinned_ip
+        self._require_pin_fn = require_pin_fn or (lambda: False)
         super().__init__()
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
         host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
         orig_host = host_params.get("host")
-        port = host_params.get("port")
-        pinned_ip = self._lookup_pinned_ip(orig_host, port)
-        if pinned_ip:
-            host_params["host"] = pinned_ip
-            if host_params.get("scheme") == "https" and orig_host:
-                # Preserve TLS SNI and certificate SAN hostname verification against original host.
-                pool_kwargs["server_hostname"] = orig_host
-                pool_kwargs["assert_hostname"] = orig_host
+        scheme = (host_params.get("scheme") or "").lower()
+        effective_port = _normalize_port(host_params.get("port"), scheme)
+        pinned_ip = self._lookup_pinned_ip(orig_host, effective_port, scheme)
+        if not pinned_ip:
+            if self._require_pin_fn():
+                raise ImageOriginError(
+                    "Refusing HTTP request without a validated destination IP pin for "
+                    f"'{orig_host or '<unknown>'}:{effective_port}'."
+                )
+            return host_params, pool_kwargs
+
+        host_params["host"] = pinned_ip
+        host_params["port"] = effective_port
+        if scheme == "https" and orig_host:
+            # Preserve TLS SNI and certificate SAN hostname verification against original host.
+            pool_kwargs["server_hostname"] = orig_host
+            pool_kwargs["assert_hostname"] = orig_host
         return host_params, pool_kwargs
 
 
@@ -288,7 +309,10 @@ class SecureImageLoader:
             sess = requests.Session()
             # Ignore HTTP(S)_PROXY env vars so proxy settings cannot bypass origin/IP validation.
             sess.trust_env = False
-            adapter = _PinnedIPHTTPAdapter(self._lookup_pinned_ip)
+            adapter = _PinnedIPHTTPAdapter(
+                self._lookup_pinned_ip,
+                require_pin_fn=self._is_pin_required,
+            )
             sess.mount("http://", adapter)
             sess.mount("https://", adapter)
             self._session = sess
@@ -302,33 +326,49 @@ class SecureImageLoader:
         origins = list(config.allowed_origins)
         if self.label_studio_url:
             ls_scheme, ls_host, ls_port = _origin_of(self.label_studio_url)
-            default_port = 443 if ls_scheme == "https" else 80
+            default_port = _normalize_port(None, ls_scheme)
             ls_origin = f"{ls_scheme}://{ls_host}" + ("" if ls_port == default_port else f":{ls_port}")
             if ls_origin not in origins:
                 origins.append(ls_origin)
         self.trusted_origins = tuple(origins)
 
-    def _lookup_pinned_ip(self, host: str | None, port: int | None) -> str | None:
-        if not host or port is None:
+    def _is_pin_required(self) -> bool:
+        explicit = getattr(self._dns_pin_local, "require_pin", None)
+        if explicit is not None:
+            return bool(explicit)
+        return self._dns_validator is None
+
+    def _lookup_pinned_ip(
+        self, host: str | None, port: int | None, scheme: str | None = None
+    ) -> str | None:
+        if not host:
             return None
         pins: dict[tuple[str, int], str] | None = getattr(self._dns_pin_local, "pins", None)
         if not pins:
             return None
-        return pins.get((host.lower(), int(port)))
+        normalized_host = host.lower().strip("[]")
+        effective_port = _normalize_port(port, scheme)
+        return pins.get((normalized_host, effective_port))
 
     @contextmanager
     def _pinned_host_context(self, hostname: str, port: int, pinned_ip: str | None) -> Iterator[None]:
-        if not pinned_ip:
-            yield
-            return
-        pins: dict[tuple[str, int], str] = getattr(self._dns_pin_local, "pins", {})
-        updated = dict(pins)
-        updated[(hostname.lower(), int(port))] = pinned_ip
+        require_pin = self._dns_validator is None
+        if require_pin and not pinned_ip:
+            raise ImageOriginError(
+                f"DNS resolution produced no validated IP pin for '{hostname}:{port}'."
+            )
+        prev_pins: dict[tuple[str, int], str] = getattr(self._dns_pin_local, "pins", {})
+        prev_require = getattr(self._dns_pin_local, "require_pin", None)
+        updated = dict(prev_pins)
+        if pinned_ip:
+            updated[(hostname.lower().strip("[]"), int(port))] = pinned_ip
         self._dns_pin_local.pins = updated
+        self._dns_pin_local.require_pin = require_pin
         try:
             yield
         finally:
-            self._dns_pin_local.pins = pins
+            self._dns_pin_local.pins = prev_pins
+            self._dns_pin_local.require_pin = prev_require
 
     @staticmethod
     def _normalize_ls_url(raw: str | None) -> str | None:
@@ -375,7 +415,7 @@ class SecureImageLoader:
         refresh_url = concat_urls(self.label_studio_url, "/api/token/refresh/")
         pinned_ip = self._validate_http_target(refresh_url)
         parsed = urlparse(refresh_url)
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        port = _normalize_port(parsed.port, parsed.scheme)
         safe_refresh_url = sanitize_url(refresh_url)
         timeout = (min(10.0, self.config.timeout_seconds), self.config.timeout_seconds)
 
@@ -500,7 +540,7 @@ class SecureImageLoader:
                 f"Image URL origin is not in configured trusted origins: '{sanitize_url(target_url)}'."
             )
 
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = _normalize_port(parsed.port, scheme)
         allow_local = _host_is_explicitly_local_trusted(parsed.hostname, self.trusted_origins)
         if self._dns_validator is not None:
             return self._dns_validator(parsed.hostname, port, allow_local)
@@ -589,7 +629,7 @@ class SecureImageLoader:
         for hop in range(_MAX_REDIRECTS + 1):
             pinned_ip = self._validate_http_target(current_url)
             parsed = urlparse(current_url)
-            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            port = _normalize_port(parsed.port, parsed.scheme)
             safe_target = sanitize_url(current_url)
             logger.debug("Fetching image from %s (hop=%d)", safe_target, hop)
 

@@ -477,3 +477,155 @@ def test_pinned_ip_prevents_dns_rebinding_toctou_and_ignores_env_proxies(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_adapter_pins_implicit_and_explicit_ports_and_fails_without_pin() -> None:
+    import requests as _requests
+    from backend.image_loader import _PinnedIPHTTPAdapter
+
+    cfg = ImageRetrievalConfig(
+        timeout_seconds=5.0,
+        max_image_bytes=1_000_000,
+        max_image_pixels=10_000_000,
+        allowed_origins=("https://cdn.example.com", "http://cdn.example.com"),
+    )
+    loader = SecureImageLoader(cfg)
+    adapter = _PinnedIPHTTPAdapter(loader._lookup_pinned_ip, require_pin_fn=loader._is_pin_required)
+
+    # Absent pin must fail safely rather than falling back to OS DNS resolution
+    req_unpinned = _requests.Request("GET", "https://cdn.example.com/photo.png").prepare()
+    with pytest.raises(ImageOriginError, match="without a validated destination IP pin"):
+        adapter.build_connection_pool_key_attributes(req_unpinned, verify=True)
+
+    # Implicit HTTPS port (None -> 443) and explicit HTTPS port (:443) produce identical pinned keys & TLS SNI
+    with loader._pinned_host_context("cdn.example.com", 443, "93.184.216.34"):
+        req_implicit = _requests.Request("GET", "https://cdn.example.com/photo.png").prepare()
+        hp_imp, pk_imp = adapter.build_connection_pool_key_attributes(req_implicit, verify=True)
+        req_explicit = _requests.Request("GET", "https://cdn.example.com:443/photo.png").prepare()
+        hp_exp, pk_exp = adapter.build_connection_pool_key_attributes(req_explicit, verify=True)
+        assert hp_imp == {"scheme": "https", "host": "93.184.216.34", "port": 443}
+        assert hp_exp == {"scheme": "https", "host": "93.184.216.34", "port": 443}
+        assert pk_imp["server_hostname"] == "cdn.example.com"
+        assert pk_imp["assert_hostname"] == "cdn.example.com"
+        assert pk_exp["server_hostname"] == "cdn.example.com"
+        assert pk_exp["assert_hostname"] == "cdn.example.com"
+
+    # Implicit HTTP port (None -> 80) pins cleanly without injecting TLS-only kwargs
+    with loader._pinned_host_context("cdn.example.com", 80, "93.184.216.35"):
+        req_http = _requests.Request("GET", "http://cdn.example.com/photo.png").prepare()
+        hp_http, pk_http = adapter.build_connection_pool_key_attributes(req_http, verify=True)
+        assert hp_http == {"scheme": "http", "host": "93.184.216.35", "port": 80}
+        assert "server_hostname" not in pk_http
+        assert "assert_hostname" not in pk_http
+
+
+def test_actual_adapter_connection_binds_pinned_ip_on_implicit_ports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib3.connection
+    import urllib3.util.connection
+
+    png = _make_png_bytes(16, 16)
+    seen_hosts: list[str] = []
+
+    class _HostHeaderServer(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_hosts.append(self.headers.get("Host", ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+
+        def log_message(self, format: str, *args) -> None:  # pragma: no cover
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HostHeaderServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cfg = ImageRetrievalConfig(
+            timeout_seconds=5.0,
+            max_image_bytes=1_000_000,
+            max_image_pixels=10_000_000,
+            allowed_origins=("http://cdn.example.com", "https://cdn.example.com"),
+        )
+        loader = SecureImageLoader(cfg)
+
+        # 1. End-to-end HTTP connection on implicit port 80:
+        # Simulate public IP resolution first, then DNS rebinding if queried again,
+        # while routing the pinned public IP socket connection to our local test server.
+        dns_calls_cdn = 0
+        socket_targets_http: list[tuple[str, int]] = []
+        real_create_conn = urllib3.util.connection.create_connection
+        real_getaddrinfo = socket.getaddrinfo
+
+        def _fake_dns_http(host, port, family=0, type=0, proto=0, flags=0):
+            nonlocal dns_calls_cdn
+            if host == "cdn.example.com":
+                dns_calls_cdn += 1
+                if dns_calls_cdn == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+            return real_getaddrinfo(host, port, family, type, proto, flags)
+
+        def _intercept_create_conn(address, *args, **kwargs):
+            socket_targets_http.append(address)
+            assert address == ("93.184.216.34", 80), f"Expected pinned IP+port 80, got {address}"
+            return real_create_conn(("127.0.0.1", server.server_port), *args, **kwargs)
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_dns_http)
+        monkeypatch.setattr(urllib3.util.connection, "create_connection", _intercept_create_conn)
+
+        arr = loader.load_image_bgr("http://cdn.example.com/photo.png")
+        assert arr.shape == (16, 16, 3)
+        assert dns_calls_cdn == 1
+        assert socket_targets_http == [("93.184.216.34", 80)]
+        assert seen_hosts[-1] == "cdn.example.com"
+
+        # 2. Actual urllib3 HTTPS connection setup on implicit port 443:
+        # Capture the real pool connection arguments (host, port, assert_hostname, tls server_hostname).
+        captured_tls: list[dict] = []
+
+        def _fake_https_urlopen(self, method, url, *args, **kwargs):
+            captured_tls.append(
+                {
+                    "pool_host": self.host,
+                    "pool_port": self.port,
+                    "assert_hostname": self.assert_hostname,
+                    "conn_kw_server_hostname": self.conn_kw.get("server_hostname"),
+                    "headers_host": (kwargs.get("headers") or {}).get("Host"),
+                }
+            )
+            return urllib3.response.HTTPResponse(
+                body=io.BytesIO(png),
+                headers={"Content-Type": "image/png", "Content-Length": str(len(png))},
+                status=200,
+                preload_content=False,
+            )
+
+        dns_calls_https = 0
+
+        def _fake_dns_https(host, port, family=0, type=0, proto=0, flags=0):
+            nonlocal dns_calls_https
+            dns_calls_https += 1
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.99", port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_dns_https)
+        monkeypatch.setattr(urllib3.connectionpool.HTTPSConnectionPool, "urlopen", _fake_https_urlopen)
+
+        arr_tls = loader.load_image_bgr("https://cdn.example.com/photo.png")
+        assert arr_tls.shape == (16, 16, 3)
+        assert dns_calls_https == 1
+        assert captured_tls == [
+            {
+                "pool_host": "93.184.216.99",
+                "pool_port": 443,
+                "assert_hostname": "cdn.example.com",
+                "conn_kw_server_hostname": "cdn.example.com",
+                "headers_host": "cdn.example.com",
+            }
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()

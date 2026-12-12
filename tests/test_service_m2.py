@@ -466,6 +466,14 @@ def test_healthcheck_and_sanitized_errors(
     with pytest.raises(ConfigError, match="must be set together"):
         create_app(initialize_model=False, config_path=cfg_path)
 
+    # REQUIRE_BASIC_AUTH=true rejects missing Basic Auth credentials
+    monkeypatch.delenv("ML_SERVER_BASIC_AUTH_USER", raising=False)
+    monkeypatch.setenv("REQUIRE_BASIC_AUTH", "true")
+    reset_runtime_for_tests()
+    with pytest.raises(ConfigError, match="REQUIRE_BASIC_AUTH=true"):
+        create_app(initialize_model=False, config_path=cfg_path)
+    monkeypatch.delenv("REQUIRE_BASIC_AUTH", raising=False)
+
     # Authenticated server + backend.healthcheck
     monkeypatch.setenv("ML_SERVER_BASIC_AUTH_USER", "hcuser")
     monkeypatch.setenv("ML_SERVER_BASIC_AUTH_PASS", "hcsecret")

@@ -31,7 +31,7 @@ def _run_git(args: list[str], cwd: Path | None = None) -> str:
 def _apply_patches(target: Path, patches_dir: Path) -> None:
     if not patches_dir.is_dir():
         return
-    for patch_file in sorted(patches_dir.glob("*.patch")):
+    for patch_file in sorted(patches_dir.glob("yolov7_*.patch")):
         # Skip patches already applied so repeated setup invocations stay idempotent.
         reverse_check = subprocess.run(
             ["git", "apply", "--reverse", "--check", str(patch_file)],

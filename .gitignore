@@ -33,6 +33,7 @@ configs/*.local.yaml
 
 # Upstream pinned clone & model weights / partial downloads
 third_party/yolov7/
+third_party/label-studio-ml-backend/
 yolov7/
 label-studio-ml-backend/
 models/*

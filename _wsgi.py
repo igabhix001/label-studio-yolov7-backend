@@ -99,10 +99,16 @@ def create_app(*, initialize_model: bool = True, config_path: str | None = None)
 
     basic_user = (os.getenv("BASIC_AUTH_USER") or os.getenv("ML_SERVER_BASIC_AUTH_USER") or "").strip() or None
     basic_pass = (os.getenv("BASIC_AUTH_PASS") or os.getenv("ML_SERVER_BASIC_AUTH_PASS") or "").strip() or None
+    require_auth = os.getenv("REQUIRE_BASIC_AUTH", "false").strip().lower() in {"1", "true", "yes"}
     if bool(basic_user) != bool(basic_pass):
         raise ConfigError(
             "Both BASIC_AUTH_USER and BASIC_AUTH_PASS (or ML_SERVER_BASIC_AUTH_USER/PASS) "
             "must be set together when enabling Basic Auth."
+        )
+    if require_auth and not (basic_user and basic_pass):
+        raise ConfigError(
+            "Basic Authentication is required when REQUIRE_BASIC_AUTH=true. "
+            "Set ML_SERVER_BASIC_AUTH_USER and ML_SERVER_BASIC_AUTH_PASS."
         )
 
     # Clear upstream module-global BASIC_AUTH before init_app so repeated test/app setups stay isolated.

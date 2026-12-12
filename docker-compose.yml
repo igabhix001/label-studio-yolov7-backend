@@ -1,5 +1,51 @@
+# Production-hardened Docker Compose configuration for the YOLOv7 ML backend.
+#
+# IMPORTANT:
+# - yolov7-backend (CPU) and yolov7-backend-gpu (CUDA) bind the same host PORT (default 9090).
+#   Start ONLY ONE service at a time unless you assign distinct ports explicitly:
+#     CPU: docker compose up -d yolov7-backend
+#     GPU: docker compose --profile gpu up -d yolov7-backend-gpu
+# - Basic Authentication (ML_SERVER_BASIC_AUTH_USER / ML_SERVER_BASIC_AUTH_PASS) is REQUIRED
+#   and binds to 127.0.0.1 by default so port 9090 is never exposed unencrypted on 0.0.0.0.
+#   Place an HTTPS reverse proxy (e.g. ALB, Nginx, Caddy) with TLS termination in front of it.
+# - For local unauthenticated testing alongside a dev Label Studio instance, see docker-compose.ls-dev.yml.
+
+x-backend-common: &backend-common
+  env_file:
+    - path: .env
+      required: false
+  environment: &backend-env
+    PORT: ${PORT:-9090}
+    WORKERS: ${WORKERS:-1}
+    THREADS: ${THREADS:-1}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    MODEL_CONFIG_PATH: /app/config/model.yaml
+    ALLOWED_MODEL_DIRS: /models
+    MODEL_DIR: /tmp/ls-ml-cache
+    YOLOV7_DIR: /opt/yolov7
+    REQUIRE_BASIC_AUTH: ${REQUIRE_BASIC_AUTH:-true}
+    ML_SERVER_BASIC_AUTH_USER: ${ML_SERVER_BASIC_AUTH_USER:-}
+    ML_SERVER_BASIC_AUTH_PASS: ${ML_SERVER_BASIC_AUTH_PASS:-}
+    LABEL_STUDIO_URL: ${LABEL_STUDIO_URL:-}
+    LABEL_STUDIO_API_KEY: ${LABEL_STUDIO_API_KEY:-}
+    IMAGE_ALLOWED_ORIGINS: ${IMAGE_ALLOWED_ORIGINS:-}
+  ports:
+    - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-9090}:${PORT:-9090}"
+  volumes:
+    - ./models:/models:ro
+    - ${MODEL_CONFIG_FILE:-./configs/model.example.yaml}:/app/config/model.yaml:ro
+  read_only: true
+  tmpfs:
+    - /tmp:size=256M,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  restart: unless-stopped
+
 services:
   yolov7-backend:
+    <<: *backend-common
     build:
       context: .
       dockerfile: Dockerfile
@@ -9,33 +55,9 @@ services:
         TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.22.1}
     image: label-studio-yolov7-backend:cpu
     container_name: label-studio-yolov7-backend
-    ports:
-      - "${PORT:-9090}:${PORT:-9090}"
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      PORT: ${PORT:-9090}
-      WORKERS: ${WORKERS:-1}
-      THREADS: ${THREADS:-1}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      MODEL_CONFIG_PATH: /app/config/model.yaml
-      ALLOWED_MODEL_DIRS: /models
-      MODEL_DIR: /tmp/ls-ml-cache
-      YOLOV7_DIR: /opt/yolov7
-    volumes:
-      - ./models:/models:ro
-      - ${MODEL_CONFIG_FILE:-./configs/model.example.yaml}:/app/config/model.yaml:ro
-    read_only: true
-    tmpfs:
-      - /tmp:size=256M,mode=1777
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    restart: unless-stopped
 
   yolov7-backend-gpu:
+    <<: *backend-common
     profiles:
       - gpu
     build:
@@ -47,30 +69,6 @@ services:
         TORCHVISION_VERSION: ${TORCHVISION_VERSION:-0.22.1}
     image: label-studio-yolov7-backend:cu118
     container_name: label-studio-yolov7-backend-gpu
-    ports:
-      - "${PORT:-9090}:${PORT:-9090}"
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      PORT: ${PORT:-9090}
-      WORKERS: ${WORKERS:-1}
-      THREADS: ${THREADS:-1}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      MODEL_CONFIG_PATH: /app/config/model.yaml
-      ALLOWED_MODEL_DIRS: /models
-      MODEL_DIR: /tmp/ls-ml-cache
-      YOLOV7_DIR: /opt/yolov7
-    volumes:
-      - ./models:/models:ro
-      - ${MODEL_CONFIG_FILE:-./configs/model.example.yaml}:/app/config/model.yaml:ro
-    read_only: true
-    tmpfs:
-      - /tmp:size=256M,mode=1777
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
     deploy:
       resources:
         reservations:
@@ -78,4 +76,3 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    restart: unless-stopped
